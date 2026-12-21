@@ -1,0 +1,31 @@
+{
+    "geode": "6.1.0",
+    "gd": {
+        "win": "2.2091"
+    },
+    "id": "snix.extra_high_quality",
+    "name": "Extra High Quality",
+    "version": "v1.0.0",
+    "developer": "Snix",
+    "early-load": true,
+    "description": "Adds an Extra High (8x, -xuhd) texture quality tier above High with automatic fallback to High (-uhd), Texture Loader support, and a public mod API.",
+    "api": {
+        "include": [
+            "include/*.hpp"
+        ]
+    },
+    "settings": {
+        "xuhd-mipmaps": {
+            "type": "bool",
+            "name": "Trilinear Mipmaps & Anisotropic Filtering",
+            "description": "Adds a half-size mipmap (level 1, the same resolution as High) with trilinear and anisotropic filtering to Extra High (-xuhd) textures, so 8x assets stay smooth instead of shimmering at 720p/1080p/1440p. Reload textures after changing.",
+            "default": true
+        },
+        "log-xuhd-loads": {
+            "type": "bool",
+            "name": "Log -xuhd Asset Resolution",
+            "description": "Logs Extra High (-xuhd) asset lookups, fallback resolutions, texture tagging, and GPU texture-size guard triggers to the Geode console/log.",
+            "default": false
+        }
+    }
+}
