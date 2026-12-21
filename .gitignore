@@ -1,0 +1,5 @@
+build/
+tools/.venv/
+tools/bin/
+tools/weights/
+__pycache__/
