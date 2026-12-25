@@ -18,7 +18,15 @@ Extra High Quality (`snix.extra_high_quality`) is a [Geode](https://geode-sdk.or
 
 ## Comparisons
 
-In-game screenshots at native resolution, with High on the left and Extra High on the right.
+High is on the left, Extra High on the right.
+
+<p align="center">
+  <img src="docs/images/compare-menu.png" alt="Hard Demon difficulty face at High (4x), left, and Extra High (8x), right, with a zoomed-in view of the eye and teeth below">
+  <br>
+  <sub><b>Menu icons:</b> the Hard Demon face at full 8x size, with a 2x zoom below. Made from the texture files, not a screenshot.</sub>
+</p>
+
+The next three are in-game screenshots at native resolution.
 
 <p align="center">
   <img src="docs/images/compare-spikes.png" alt="Spike outline at High (4x), left, and Extra High (8x), right">
