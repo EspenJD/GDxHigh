@@ -11,12 +11,27 @@ Instead of changing `CCDirector::m_fContentScaleFactor` globally (which would br
 - **GPU `GL_MAX_TEXTURE_SIZE` safety guard** probes `-xuhd` image dimensions before GPU upload; oversized or unreadable sheets log a warning and fall back cleanly to `-uhd` (along with any paired `-xuhd.plist`/`.fnt`) instead of turning black.
 - **Crash-loop guard** detects crashes occurring during asset loading/reloading in Extra High mode and automatically disables Extra High on the next launch to prevent boot loops.
 
+### Loading Speed
+
+An `-xuhd` sheet has four times as many pixels as its `-uhd` version. These parts keep loading times close to High without lowering the quality.
+
+- **Decoding ahead** (`src/image/TexturePredecoder`): while GD is still creating its window, up to 6 threads decode the textures the loading screen is about to ask for. The list is only a guess. Path resolution still decides what is loaded, and anything that was not prepared is decoded on the spot. All leftover buffers are freed when the main menu opens. They never use more than 1.5 GB or a quarter of the free memory.
+- **Fast PNG decoder** (`src/image/FastPng`): handles 8-bit RGBA, non-interlaced PNGs with [libdeflate](https://github.com/ebiggers/libdeflate) and SSE2. It leaves every other file to the regular loader (including mods that replace it, such as ImagePlus). The pixels are identical to what ImagePlus produces; Cocos' own loader rounds semi-transparent colors up by at most 1/255. Save `-xuhd` textures in that format to benefit from it.
+- **Mipmaps without waiting** (`src/image/XuhdMipmaps`): both mip levels are allocated before the pixels are uploaded, and OpenGL is never asked for its state in between, because that makes the driver finish all queued uploads first. Textures made by Async Load API get room for the second level when they are created, so they do not have to be copied afterwards.
+- **No leftovers after a reload:** GD never frees the textures it loaded while starting, which would cost over 5 GB of VRAM after the first switch between High and Extra High. The mod frees them when GD drops its texture cache.
+- **No duplicate textures:** GD forgets the textures of icons and death effects it no longer needs, but keeps their sprite frames, so the memory stays in use and the next load creates the texture again. The mod reuses icon textures instead, and frees the previous death effect when another one is loaded. With Globed installed, death effects stay loaded and are reused. A texture is also loaded only once if mods write its path with different slashes.
+
 ## Player Usage
 
-1. Open **Options -> Graphics -> Texture Quality** and cycle past **High** to select **Extra High**.
-2. Click **Apply** to reload textures into Extra High mode.
-3. **Uninstall-safe:** GD's own `m_texQuality` save value stays on **High (`3`)**, while the Extra High toggle is stored in Geode mod save data. Uninstalling the mod cleanly reverts GD to High without corrupting `CCGameManager.dat`.
-4. Enable **Log -xuhd Asset Resolution** (`log-xuhd-loads`) in Geode mod settings to inspect `-xuhd` lookups, fallbacks, texture tags, and GPU size-guard messages in the Geode log.
+1. Install `snix.extra_high_quality.geode` (and optionally `geode.texture-loader` if you want to stack other texture packs on top).
+2. Open **Options -> Graphics -> Texture Quality**, cycle past **High** to select **Extra High**, and click **Apply**.
+3. **Getting the 8x Textures:** If no `-xuhd` texture pack is active yet, the mod prompts you with three choices:
+   - **Download Automatically:** Streams `Vanilla-Extra-High-8x.zip` directly from [GitHub Releases](https://github.com/EspenJD/GDxHigh/releases/latest) (~550–760 MB) with a live progress bar, verifies its SHA-256 checksum (when present), extracts it safely into your Texture Loader packs folder (or the mod's save folder if Texture Loader isn't installed), activates it automatically, and reloads textures.
+   - **Manual (GitHub):** Opens GitHub Releases in your browser so you can download `Vanilla-Extra-High-8x.zip` yourself and drop it into `geode/config/geode.texture-loader/packs/`.
+   - **Skip:** Continues enabling Extra High without downloading (falls back to High for missing `-xuhd` assets).
+   - You can also trigger **Download** or open **GitHub** at any time from **Geode Mod Settings -> Extra High Quality**.
+4. **Uninstall-safe:** GD's own `m_texQuality` save value stays on **High (`3`)**, while the Extra High toggle is stored in Geode mod save data. Uninstalling the mod cleanly reverts GD to High without corrupting `CCGameManager.dat`.
+5. Enable **Log -xuhd Asset Resolution** (`log-xuhd-loads`) in Geode mod settings to inspect `-xuhd` lookups, fallbacks, texture tags, and GPU size-guard messages in the Geode log.
 
 ## Creating `-xuhd` Texture Packs
 
@@ -117,31 +132,35 @@ extra_high::ExtraHighChangedEvent().listen([](bool isNowEnabled) {
 
 ## Generating the Vanilla 8x Pack
 
-`tools/upscale_to_xuhd.py` upscales the vanilla `-uhd` textures to a `-xuhd` Texture Loader pack, following the upscaling and post-processing steps of Texture-Manager-2 0.5.1. The top of the script describes what happens to each type of texture.
+`tools/upscale_to_xuhd.py` upscales the vanilla `-uhd` textures to a `-xuhd` Texture Loader pack using the **StarSample V2.0** vector-cartoon super-resolution models (`2x-StarSample-V2-HQ` HAT Transformer for all icons and `2x-StarSample-V2` ESRGAN for UI/sheets/fonts/backgrounds by default), with separate AI alpha upscaling, automatic grayscale chroma locking (zero colored pixels on monochrome black outlines), seamless wrap-X tiling for backgrounds, Lanczos 2× for soft glows/fire, and exact 2× nearest-neighbor for pixel art.
 
-It needs Windows, a Vulkan-capable GPU, and:
-- Python 3 with `numpy` and `Pillow`
-- `tools/bin/realesrgan/` and `tools/bin/waifu2x/`: the `realesrgan-ncnn-vulkan` and `waifu2x-ncnn-vulkan` releases, including their model folders
-- `tools/bin/tm2_finish.dll`, built from `tools/` in the same environment as the mod (see [Building](#building)):
+It needs Python 3 with PyTorch (CUDA recommended), `spandrel`, `numpy`, and `Pillow` (pre-installed in `tools/.venv/`). Model weights are cached in `tools/weights/` and auto-downloaded on first run if missing. Optional `tools/bin/tm2_finish.dll` accelerates transparent-pixel RGB bleeding (falls back to NumPy automatically).
 
-```cmd
-clang-cl /std:c++17 /O2 /EHsc /LD tm2_finish.cpp /Fe:bin/tm2_finish.dll
-```
-
-Then run:
+Run:
 
 ```cmd
-python tools/upscale_to_xuhd.py
+tools\.venv\Scripts\python.exe tools/upscale_to_xuhd.py
 ```
 
 | Option | Meaning |
 | --- | --- |
+| `--mode balanced\|hq\|fast` | `balanced` (default): `2x-StarSample-V2-HQ` (HAT bf16) for all icons + `2x-StarSample-V2` (ESRGAN fp16) for UI/sheets/fonts/BGs. `hq`: HAT everywhere. `fast`: ESRGAN everywhere. |
+| `--categories <list>` | Run only selected categories (`pixel,glow,icon_sheet,ui_sheet,ui_standalone,font,tiled`). |
 | `--src`, `--dst` | Game `Resources` folder and output pack. The defaults point to the standard Steam install. |
 | `--skip-existing` | Only generate textures that are missing from the pack. |
 | `--patch-gutters` | Only add the 2 px edge borders to sheets that are already in the pack, without upscaling again. Safe to run more than once. |
 | `--backup-dir <folder>` | With `--patch-gutters`: keep a copy of every sheet that gets changed. |
 
 Sheets are re-packed at exactly twice their size. Frames whose edges the `-uhd` sheet repeats in the gutter get the same treatment at 2 px; other frames keep an empty gutter, as in vanilla.
+
+### Packaging a GitHub Release
+To bundle `Vanilla-Extra-High-8x.zip`, its `.sha256` checksum (verified automatically by the in-mod downloader), and `snix.extra_high_quality.geode` into `dist/`:
+
+```cmd
+python tools/package_release_pack.py
+```
+
+Pass `--optimize` to run a lossless `oxipng` pass on a temporary copy before zipping. Upload all three files from `dist/` to a GitHub Release so both automatic in-mod downloads and manual downloads work immediately.
 
 ## Building
 
@@ -153,3 +172,5 @@ set "PATH=C:\Program Files\LLVM\bin;%PATH%"
 cmake -B build -G Ninja -DCMAKE_BUILD_TYPE=RelWithDebInfo -DCMAKE_C_COMPILER=clang-cl -DCMAKE_CXX_COMPILER=clang-cl -DCMAKE_LINKER=lld-link
 cmake --build build
 ```
+
+CMake downloads [libdeflate](https://github.com/ebiggers/libdeflate) (MIT license) and links it statically, so players do not need anything extra.

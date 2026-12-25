@@ -483,6 +483,25 @@ void ExtraHighManager::loadSavedStateOnce() {
         mod->getSettingValue<bool>("xuhd-mipmaps"),
         std::memory_order_release
     );
+    m_packPromptDismissed.store(
+        mod->getSavedValue<bool>("dismissed-pack-prompt", false),
+        std::memory_order_release
+    );
+
+    std::string savedPack = mod->getSavedValue<std::string>("managed-pack-path", "");
+    if (!savedPack.empty()) {
+        std::error_code ec;
+        auto nativePath = toNativePath(savedPack);
+        if (std::filesystem::is_directory(nativePath, ec) && !ec) {
+            std::lock_guard lock(m_searchPathMutex);
+            m_managedPackPath = normalizeSearchPath(nativePath);
+            log::info("[ExtraHigh] Loaded managed 8x pack path: {}", m_managedPackPath);
+        } else {
+            log::info("[ExtraHigh] Previously managed 8x pack folder no longer exists; clearing saved path.");
+            mod->setSavedValue("managed-pack-path", std::string{});
+            (void)mod->saveData();
+        }
+    }
 }
 
 bool ExtraHighManager::isExtraHighEnabled() const {
@@ -929,30 +948,172 @@ std::vector<std::string> ExtraHighManager::getExtraSearchPaths() const {
     return m_extraSearchPaths;
 }
 
+void ExtraHighManager::setManagedPackPath(std::filesystem::path const& path) {
+    if (path.empty()) return;
+    std::string normalized = normalizeSearchPath(path);
+    {
+        std::lock_guard lock(m_searchPathMutex);
+        m_managedPackPath = normalized;
+    }
+    m_packPromptDismissed.store(false, std::memory_order_release);
+    auto* mod = Mod::get();
+    mod->setSavedValue("managed-pack-path", normalized);
+    mod->setSavedValue("dismissed-pack-prompt", false);
+    (void)mod->saveData();
+
+    clearGpuFitCache();
+    if (isMainThread()) {
+        if (auto* fu = CCFileUtils::sharedFileUtils()) {
+            fu->purgeCachedEntries();
+        }
+    }
+    log::info("[ExtraHigh] Registered managed 8x pack path: {}", normalized);
+}
+
+void ExtraHighManager::clearManagedPackPath() {
+    {
+        std::lock_guard lock(m_searchPathMutex);
+        m_managedPackPath.clear();
+    }
+    auto* mod = Mod::get();
+    mod->setSavedValue("managed-pack-path", std::string{});
+    (void)mod->saveData();
+    clearGpuFitCache();
+    if (isMainThread()) {
+        if (auto* fu = CCFileUtils::sharedFileUtils()) {
+            fu->purgeCachedEntries();
+        }
+    }
+}
+
+std::string ExtraHighManager::getManagedPackPath() const {
+    std::lock_guard lock(m_searchPathMutex);
+    return m_managedPackPath;
+}
+
+bool ExtraHighManager::isPackPromptDismissed() const {
+    return m_packPromptDismissed.load(std::memory_order_acquire);
+}
+
+void ExtraHighManager::setPackPromptDismissed(bool dismissed) {
+    m_packPromptDismissed.store(dismissed, std::memory_order_release);
+    auto* mod = Mod::get();
+    mod->setSavedValue("dismissed-pack-prompt", dismissed);
+    (void)mod->saveData();
+}
+
+bool ExtraHighManager::hasAnyActiveXuhdPack(CCFileUtils* fu) const {
+    if (!fu) {
+        fu = CCFileUtils::sharedFileUtils();
+    }
+    if (!fu) return false;
+
+    static constexpr char const* kProbeAssets[] = {
+        "GJ_GameSheet-xuhd.png",
+        "GJ_GameSheet02-xuhd.png",
+        "GJ_GameSheet03-xuhd.png",
+        "GJ_LaunchSheet-xuhd.png",
+        "bigFont-xuhd.png",
+        "icons/player_01-xuhd.png"
+    };
+
+    auto ordered = buildOrderedSearchPaths(fu);
+    for (auto const& sp : ordered) {
+        for (char const* probe : kProbeAssets) {
+            std::string full = joinRelativeToDir(sp.path, probe);
+            std::error_code ec;
+            if (std::filesystem::is_regular_file(toNativePath(full), ec) && !ec) {
+                return true;
+            }
+        }
+    }
+    return false;
+}
+
+std::optional<std::filesystem::path> ExtraHighManager::findUnappliedTextureLoaderPack() const {
+    auto* tlMod = Loader::get()->getLoadedMod("geode.texture-loader");
+    if (!tlMod) return std::nullopt;
+
+    auto configDir = tlMod->getConfigDir().toStdPath();
+    if (!configDir) return std::nullopt;
+
+    std::error_code ec;
+    auto packDir = *configDir / "packs" / extra_high_internal::kPackFolderName;
+    if (std::filesystem::is_directory(packDir, ec) && !ec) {
+        static constexpr char const* kProbes[] = {
+            "GJ_GameSheet-xuhd.png",
+            "bigFont-xuhd.png",
+            "icons/player_01-xuhd.png"
+        };
+        for (char const* p : kProbes) {
+            if (std::filesystem::is_regular_file(packDir / p, ec) && !ec) {
+                return packDir;
+            }
+        }
+    }
+    auto packZip = *configDir / "packs" / extra_high_internal::kPackAssetName;
+    if (std::filesystem::is_regular_file(packZip, ec) && !ec) {
+        return packZip;
+    }
+    return std::nullopt;
+}
+
 std::vector<ExtraHighManager::SearchCandidate> ExtraHighManager::buildOrderedSearchPaths(
     CCFileUtils* fu
 ) const {
     std::vector<SearchCandidate> ordered;
     if (!fu) return ordered;
 
-    auto extraPaths = getExtraSearchPaths();
-    ordered.reserve(fu->m_searchPathArray.size() + extraPaths.size());
+    std::vector<std::string> extraPaths;
+    std::string managedPath;
+    {
+        std::lock_guard lock(m_searchPathMutex);
+        extraPaths = m_extraSearchPaths;
+        managedPath = m_managedPackPath;
+    }
 
-    bool insertedExtra = extraPaths.empty();
+    // Avoid duplicating the managed pack path if Texture Loader or an API caller already added it.
+    if (!managedPath.empty()) {
+        std::string const managedCmp = canonicalComparePath(managedPath);
+        for (auto const& sp : fu->m_searchPathArray) {
+            if (canonicalComparePath(sp) == managedCmp) {
+                managedPath.clear();
+                break;
+            }
+        }
+        if (!managedPath.empty()) {
+            for (auto const& ep : extraPaths) {
+                if (canonicalComparePath(ep) == managedCmp) {
+                    managedPath.clear();
+                    break;
+                }
+            }
+        }
+    }
+
+    ordered.reserve(fu->m_searchPathArray.size() + extraPaths.size() + (managedPath.empty() ? 0 : 1));
+
+    bool const hasExtra = !extraPaths.empty() || !managedPath.empty();
+    bool insertedExtra = !hasExtra;
+    auto pushExtras = [&]() {
+        for (auto const& ep : extraPaths) {
+            ordered.push_back({ep, true});
+        }
+        if (!managedPath.empty()) {
+            ordered.push_back({managedPath, true});
+        }
+    };
+
     for (auto const& sp : fu->m_searchPathArray) {
         if (!insertedExtra && isVanillaResourceSearchPath(sp, fu->m_strDefaultResRootPath)) {
-            for (auto const& ep : extraPaths) {
-                ordered.push_back({ep, true});
-            }
+            pushExtras();
             insertedExtra = true;
         }
         ordered.push_back({sp, false});
     }
 
     if (!insertedExtra) {
-        for (auto const& ep : extraPaths) {
-            ordered.push_back({ep, true});
-        }
+        pushExtras();
     }
     return ordered;
 }

@@ -1,4 +1,5 @@
 #include "ExtraHighManager.hpp"
+#include "image/XuhdMipmaps.hpp"
 
 #include <Geode/Geode.hpp>
 #include <Geode/loader/Dispatch.hpp>
@@ -765,7 +766,8 @@ namespace {
         s_moreIconsGetName = queryEventExport<MoreIconsGetNameFn>("hiimjustin000.more_icons/IconInfo::getName");
         s_moreIconsGetAllTextures = queryEventExport<MoreIconsGetAllTexturesFn>("hiimjustin000.more_icons/IconInfo::getAllTextures");
 
-        if (refreshFn && s_moreIconsGetIcons &&
+        // Without preRefresh, refreshing would lose the selected icons.
+        if (s_moreIconsPreRefresh && refreshFn && s_moreIconsGetIcons &&
             (s_moreIconsGetShortName || s_moreIconsGetName || s_moreIconsGetAllTextures)) {
             s_origMoreIconsRefresh = refreshFn;
             auto res = Mod::get()->hook(
@@ -819,18 +821,27 @@ namespace extra_high_internal {
         installAsyncLoadInterop(true);
         installMoreIconsInterop();
     }
+
+    void prepareAsyncLoadMipmaps() {
+        xuhd_mipmaps::clearAsyncLoadTextures();
+        if (s_asyncInteropActive.load(std::memory_order_acquire)) {
+            xuhd_mipmaps::installAsyncLoadHook(reinterpret_cast<void*>(s_asyncFileExists));
+        }
+    }
+
+    void purgeMoreIconsXuhdEntries() {
+        if (!s_origMoreIconsRefresh || !hasBogusMoreIconsXuhdEntries()) return;
+        // The selected icons point into the lists, and removing entries moves the others. preRefresh
+        // remembers which icons they are, and refresh finds them again.
+        s_moreIconsPreRefresh();
+        purgeBogusMoreIconsXuhdEntries();
+        s_origMoreIconsRefresh();
+    }
 }
 
 $on_game(TexturesLoaded) {
-    // Safety net: if More Icons finished a pack scan without calling refreshIcons, purge & refresh now.
-    if (s_origMoreIconsRefresh && hasBogusMoreIconsXuhdEntries()) {
-        if (s_moreIconsPreRefresh) {
-            s_moreIconsPreRefresh();
-        }
-        if (purgeBogusMoreIconsXuhdEntries() > 0) {
-            s_origMoreIconsRefresh();
-        }
-    }
+    // Safety net: More Icons may finish a pack scan without calling refreshIcons.
+    extra_high_internal::purgeMoreIconsXuhdEntries();
 }
 
 // More Icons hooks GameManager::sheetNameForIcon for id > 0 and converts relative "icons/<name>"

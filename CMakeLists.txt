@@ -25,4 +25,22 @@ endif()
 set(FMT_MODULE OFF CACHE BOOL "Disable fmt C++ module target for clang-cl compatibility" FORCE)
 add_subdirectory($ENV{GEODE_SDK} ${CMAKE_CURRENT_BINARY_DIR}/geode)
 
+# PNG decompression (src/image). Only the zlib decompressor is needed, linked statically.
+CPMAddPackage(
+    NAME libdeflate
+    GITHUB_REPOSITORY ebiggers/libdeflate
+    GIT_TAG v1.25
+    OPTIONS
+        "LIBDEFLATE_BUILD_SHARED_LIB OFF"
+        "LIBDEFLATE_BUILD_GZIP OFF"
+        "LIBDEFLATE_COMPRESSION_SUPPORT OFF"
+        "LIBDEFLATE_GZIP_SUPPORT OFF"
+    EXCLUDE_FROM_ALL YES
+)
+target_link_libraries(${PROJECT_NAME} libdeflate_static)
+
+if (WIN32)
+    target_link_libraries(${PROJECT_NAME} winhttp bcrypt)
+endif()
+
 setup_geode_mod(${PROJECT_NAME})
