@@ -14,7 +14,19 @@
             "include/*.hpp"
         ]
     },
+    "links": {
+        "source": "https://github.com/EspenJD/GDxHigh"
+    },
     "settings": {
+        "pack-actions": {
+            "type": "button",
+            "name": "Extra High (8x) Texture Pack",
+            "description": "Automatically download and install the Vanilla Extra High (8x) texture pack from GitHub Releases, or open GitHub Releases to download it manually.",
+            "buttons": {
+                "download": "Download",
+                "github": "GitHub"
+            }
+        },
         "xuhd-mipmaps": {
             "type": "bool",
             "name": "Trilinear Mipmaps & Anisotropic Filtering",

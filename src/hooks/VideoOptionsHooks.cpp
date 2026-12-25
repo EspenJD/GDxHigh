@@ -1,4 +1,5 @@
 #include "ExtraHighManager.hpp"
+#include "image/TexturePredecoder.hpp"
 
 #include <Geode/Geode.hpp>
 #include <Geode/ui/Notification.hpp>
@@ -42,6 +43,10 @@ class $modify(ExtraHighDirector, CCDirector) {
 };
 
 class $modify(ExtraHighVideoOptionsLayer, VideoOptionsLayer) {
+    struct Fields {
+        bool m_bypassPackPrompt = false;
+    };
+
     bool init() {
         // Clear any stale reload flag when opening Video Options.
         ExtraHighManager::get().clearPendingTextureReload();
@@ -86,6 +91,26 @@ class $modify(ExtraHighVideoOptionsLayer, VideoOptionsLayer) {
             ? ExtraHighManager::kVanillaHighQuality
             : m_textureQuality;
         bool const extraHighChanged = (wasExtraHigh != wantsExtraHigh);
+
+        // When enabling Extra High without any active -xuhd pack, let the user choose between
+        // automatic download from GitHub Releases, manual GitHub download, or skipping.
+        if (!m_fields->m_bypassPackPrompt &&
+            extraHighChanged &&
+            wantsExtraHigh &&
+            !mgr.hasAnyActiveXuhdPack()) {
+            Ref<ExtraHighVideoOptionsLayer> selfRef(this);
+            Ref<CCObject> senderRef(sender);
+            extra_high_internal::showPackDownloadPopup(
+                true,
+                [selfRef, senderRef]() {
+                    if (!selfRef || !selfRef->getParent()) return;
+                    selfRef->m_fields->m_bypassPackPrompt = true;
+                    selfRef->onApply(senderRef.data());
+                    selfRef->m_fields->m_bypassPackPrompt = false;
+                }
+            );
+            return;
+        }
 
         // Always keep GD's persisted m_texQuality within vanilla bounds (0..3), using 3 (High)
         // when Extra High is selected so uninstalling the mod cleanly falls back to High.
@@ -194,7 +219,12 @@ class $modify(ExtraHighAppDelegate, AppDelegate) {
                 gm->m_texQuality = ExtraHighManager::kVanillaHighQuality;
             }
         }
+        // Texture Loader has set up the search paths by now. Creating the window takes a while, so
+        // the first textures are ready by the time the loading screen asks for them.
+        extra_high_internal::startPredecodingStartupTextures();
         AppDelegate::setupGLView();
+        // Async Load API copies the OpenGL function pointers in LoadingLayer::init, before our hook runs.
+        extra_high_internal::prepareAsyncLoadMipmaps();
         mgr.refreshMaxTextureSize();
         ensureHighBaseQualityIfExtraHighActive();
     }
@@ -210,12 +240,13 @@ class $modify(ExtraHighLoadingLayer, LoadingLayer) {
         if (mgr.isExtraHighEnabled()) {
             mgr.setLoadingGuard(true);
         }
+        extra_high_internal::prepareAsyncLoadMipmaps();
         return LoadingLayer::init(refresh);
     }
 
     void loadAssets() {
-        auto& mgr = ExtraHighManager::get();
-        mgr.refreshMaxTextureSize();
+        // Asking OpenGL makes the driver finish all pending uploads, so only do it if necessary.
+        (void)ExtraHighManager::get().getMaxSupportedTextureSize();
         ensureHighBaseQualityIfExtraHighActive();
         LoadingLayer::loadAssets();
     }
@@ -223,9 +254,11 @@ class $modify(ExtraHighLoadingLayer, LoadingLayer) {
 
 class $modify(ExtraHighMenuLayer, MenuLayer) {
     bool init() {
+        extra_high_internal::purgeMoreIconsXuhdEntries();
         bool ok = MenuLayer::init();
         if (ok) {
             auto& mgr = ExtraHighManager::get();
+            TexturePredecoder::get().stop();
             // Startup / reload finished cleanly: disarm crash-loop guard & clear any stale flag.
             mgr.setLoadingGuard(false);
             mgr.clearPendingTextureReload();
@@ -237,6 +270,16 @@ class $modify(ExtraHighMenuLayer, MenuLayer) {
                     )) {
                     notif->show();
                 }
+            } else if (mgr.isExtraHighEnabled() &&
+                       !mgr.isPackPromptDismissed() &&
+                       !mgr.hasAnyActiveXuhdPack()) {
+                // One-time prompt on menu entry if Extra High is enabled without any active 8x pack.
+                geode::queueInMainThread([]() {
+                    auto& m = ExtraHighManager::get();
+                    if (m.isExtraHighEnabled() && !m.isPackPromptDismissed() && !m.hasAnyActiveXuhdPack()) {
+                        extra_high_internal::showPackDownloadPopup(true);
+                    }
+                });
             }
         }
         return ok;

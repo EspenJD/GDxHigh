@@ -131,10 +131,17 @@ public:
     void rememberXuhdPlistContents(PlistTexMetaResult const& meta);
     bool isKnownXuhdPlistContents(void const* data, size_t size) const;
 
-    // Public API extra search paths
+    // Public API extra search paths & managed auto-downloaded vanilla 8x pack
     geode::Result<> registerExtraHighSearchPath(std::filesystem::path const& path);
     geode::Result<> unregisterExtraHighSearchPath(std::filesystem::path const& path);
     std::vector<std::string> getExtraSearchPaths() const;
+    void setManagedPackPath(std::filesystem::path const& path);
+    void clearManagedPackPath();
+    std::string getManagedPackPath() const;
+    bool hasAnyActiveXuhdPack(cocos2d::CCFileUtils* fu = nullptr) const;
+    std::optional<std::filesystem::path> findUnappliedTextureLoaderPack() const;
+    bool isPackPromptDismissed() const;
+    void setPackPromptDismissed(bool dismissed);
     std::vector<SearchCandidate> buildOrderedSearchPaths(cocos2d::CCFileUtils* fu) const;
 
     // Runtime cache cleanup (e.g. on TexturesUnloaded)
@@ -222,6 +229,8 @@ private:
 
     mutable std::mutex m_searchPathMutex;
     std::vector<std::string> m_extraSearchPaths;
+    std::string m_managedPackPath;
+    std::atomic<bool> m_packPromptDismissed{false};
 };
 
 namespace extra_high_internal {
@@ -282,6 +291,10 @@ namespace extra_high_internal {
         std::vector<ExtraHighManager::SearchCandidate> const& orderedSearchPaths
     );
 
+    // Starts decoding the -xuhd textures the loading screen is about to load. Main thread only.
+    // Does nothing but clean up if Extra High is off.
+    void startPredecodingStartupTextures();
+
     // Installed from main.cpp on mod load to hook scalar/vector deleting destructors via vtables.
     void installDeletingDestructorHooks();
 
@@ -289,7 +302,34 @@ namespace extra_high_internal {
     void installCoreInteropHooks();
     void installModInteropHooks();
 
-    // Adds mip level 1 with trilinear filtering (+ AF) to a tagged -xuhd CCTexture2D,
-    // safely handling immutable 1-level glTexStorage2D textures (e.g. AsyncLoad).
-    void applyXuhdMipmapsToTexture(cocos2d::CCTexture2D* tex);
+    // Has to run between OpenGL starting up and Async Load API's LoadingLayer::init hook. Called again
+    // whenever the loading screen starts, to forget the textures of the previous load.
+    void prepareAsyncLoadMipmaps();
+
+    // Removes the entries More Icons created for -xuhd files and lets it look up the selected icons again.
+    // The main menu uses random and selected icons, so this has to happen before it is created.
+    void purgeMoreIconsXuhdEntries();
+
+    // In-mod Extra High (8x) texture pack downloader UI & lifecycle helpers (src/ui/PackDownloadPopup.cpp).
+    inline constexpr char const* kGitHubReleasesPageUrl =
+        "https://github.com/EspenJD/GDxHigh/releases/latest";
+    inline constexpr char const* kGitHubLatestReleaseApiUrl =
+        "https://api.github.com/repos/EspenJD/GDxHigh/releases/latest";
+    inline constexpr char const* kGitHubDirectPackUrl =
+        "https://github.com/EspenJD/GDxHigh/releases/latest/download/Vanilla-Extra-High-8x.zip";
+    inline constexpr char const* kGitHubDirectSha256Url =
+        "https://github.com/EspenJD/GDxHigh/releases/latest/download/Vanilla-Extra-High-8x.zip.sha256";
+    inline constexpr char const* kPackAssetName = "Vanilla-Extra-High-8x.zip";
+    inline constexpr char const* kPackSha256AssetName = "Vanilla-Extra-High-8x.zip.sha256";
+    inline constexpr char const* kPackFolderName = "Vanilla Extra High (8x)";
+
+    // Shows the 8x pack prompt/downloader popup.
+    // When `onSkipOrContinue` is provided (e.g. from VideoOptionsLayer::onApply), clicking Skip
+    // invokes it to continue applying Extra High without downloading; Download Automatically
+    // downloads, extracts, registers the pack, enables Extra High, and triggers reloadAll.
+    void showPackDownloadPopup(
+        bool triggeredByMissingPack,
+        geode::Function<void()> onSkipOrContinue = nullptr
+    );
+    void cancelActivePackDownload();
 }

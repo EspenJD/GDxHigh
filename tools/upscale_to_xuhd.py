@@ -1,29 +1,28 @@
 #!/usr/bin/env python3
 """
 Geometry Dash Extra High Quality (8x, -xuhd) Texture Pack Generator.
-Powered by the Texture-Manager-2 (release/0.5.1) split AI upscaler + post-processing pipeline.
+Powered by PyTorch CUDA + Spandrel using the StarSample V2.0 vector-cartoon super-resolution models.
 
 Pipeline per texture category:
   - Icons (`icons/*.plist`, non-glow frames):
-      Per-sprite split (de-rotated upright) -> TM2 bleed_transparent_rgb + pad_replicate(12, align8)
-      -> realesrgan-ncnn-vulkan (realesr-animevideov3 4x -> Triangle/bilinear downscale to 2x)
-      -> TM2 image_finish (clear_orthogonally_isolated_pixels -> bimodal sharpen 0.4
-         -> corner-locked Laplacian ink/occupancy contour smoothing + 4x4 supersampled 1px AA)
-      -> exact in-place 2x spritesheet re-packing.
+      Per-sprite split (de-rotated upright) -> clean RGB bleed + edge padding
+      -> `2x_StarSample_V2.0_HQ` (HAT Transformer, bfloat16) on RGB + separate AI Alpha pass
+         (constant-RGB secondary/extra layers skip RGB pass; achromatic sprites get exact grayscale lock)
+      -> clean transparent-pixel RGB bleed + exact in-place 2x spritesheet re-packing + 2 px gutter extrusion.
   - Icon glow frames (`*_glow_001.png`):
-      TM2 bleed_transparent_rgb + smooth Lanczos 2x (preserves soft radial falloff & exact alignment).
+      Clean RGB bleed + smooth Lanczos 2x (preserves soft radial falloff & exact alignment).
   - Menus, UI & GameSheets (`GJ_GameSheet*`, `GJ_LaunchSheet`, `GJ_ShopSheet*`, `PlayerExplosion_*`,
     standalone UI PNGs):
-      Per-sprite split (for sheets) -> TM2 bleed_transparent_rgb + pad_replicate(12, align8)
-      -> waifu2x-ncnn-vulkan (models-cunet 2x, -n -1, -t 200) with alpha-sanity retry guard
-      -> TM2 image_finish (clear_orthogonally_isolated_pixels -> bimodal hard-edge sharpen 1.0)
-      -> exact in-place 2x spritesheet re-packing.
+      Per-sprite split (for sheets) -> clean RGB bleed + edge padding
+      -> `2x_StarSample_V2.0` (ESRGAN fp16 in balanced mode, or `2x_StarSample_V2.0_HQ` HAT bf16 with `--mode hq`)
+         on RGB + separate AI Alpha pass + automatic grayscale lock on achromatic sprites
+      -> exact in-place 2x re-packing + 2 px gutter extrusion.
   - Bitmap Fonts (`*Font*.png` + `.fnt`):
-      Glyph-rect-clamped RGB bleed -> waifu2x-ncnn-vulkan (models-cunet 2x, -t 200)
-      -> TM2 bimodal hard-edge sharpen 1.0 + exact 2x `-xuhd.fnt`.
+      Glyph-rect-clamped RGB bleed -> StarSample V2.0 RGB + Alpha pass + grayscale lock on monochrome fonts
+      + exact 2x `-xuhd.fnt`.
   - Seamless tiled backgrounds & grounds (`game_bg_*`, `groundSquare_*`, `fg_*`):
-      Horizontal wrap-pad + vertical edge-pad -> waifu2x-ncnn-vulkan (models-cunet 2x, -t 200)
-      -> TM2 bimodal hard-edge sharpen 1.0 (100% seamless horizontal tiling).
+      Horizontal wrap-pad + vertical edge-pad -> StarSample V2.0 (100% seamless horizontal tiling;
+      fully opaque sheets skip the alpha pass).
   - Soft glow / additive fire (`GJ_GameSheetGlow`, `FireSheet_*`, `streak*`, etc.):
       Frame-clamped RGB bleed + smooth Lanczos 2x.
   - Pixel art (`PixelSheet_01`, `pixel`):
@@ -47,24 +46,31 @@ import pathlib
 import plistlib
 import re
 import shutil
-import subprocess
 import sys
-import tempfile
 import time
-from dataclasses import dataclass, field
+import urllib.request
+from dataclasses import dataclass
 from typing import Any
 
 import numpy as np
 from PIL import Image
+import spandrel
+import torch
 
 
 TOOLS_DIR = pathlib.Path(__file__).resolve().parent
 BIN_DIR = TOOLS_DIR / "bin"
-REALESRGAN_EXE = BIN_DIR / "realesrgan" / "realesrgan-ncnn-vulkan.exe"
-REALESRGAN_MODELS = BIN_DIR / "realesrgan" / "models"
-WAIFU2X_EXE = BIN_DIR / "waifu2x" / "waifu2x-ncnn-vulkan.exe"
-WAIFU2X_MODELS = BIN_DIR / "waifu2x" / "models-cunet"
+WEIGHTS_DIR = TOOLS_DIR / "weights"
 TM2_FINISH_DLL = BIN_DIR / "tm2_finish.dll"
+
+STARSAMPLE_HQ_PATH = WEIGHTS_DIR / "2x_StarSample_V2.0_HQ.safetensors"
+STARSAMPLE_HQ_URL = (
+    "https://github.com/Derpiesaurus/models/releases/download/v2.0_HQ/2x_StarSample_V2.0_HQ.safetensors"
+)
+STARSAMPLE_V2_PATH = WEIGHTS_DIR / "2x_StarSample_V2.0.safetensors"
+STARSAMPLE_V2_URL = (
+    "https://github.com/Derpiesaurus/models/releases/download/v2.0/2x_StarSample_V2.0.safetensors"
+)
 
 DEFAULT_GD_RESOURCES = pathlib.Path(
     r"C:\Program Files (x86)\Steam\steamapps\common\Geometry Dash\Resources"
@@ -112,95 +118,63 @@ TILED_WRAP_PREFIXES = (
 
 
 # ---------------------------------------------------------------------------
-# Native TM2 0.5.1 C++ finish helper (`bin/tm2_finish.dll`)
+# Fast Transparent-Pixel RGB Bleed (C++ DLL if present, NumPy fallback)
 # ---------------------------------------------------------------------------
-class Tm2FinishLib:
+class FastBleedLib:
     def __init__(self, dll_path: pathlib.Path = TM2_FINISH_DLL):
-        if not dll_path.is_file():
-            raise FileNotFoundError(
-                f"Missing native TM2 finish DLL at {dll_path}. "
-                f"Build tools/tm2_finish.cpp into tools/bin/tm2_finish.dll first."
-            )
-        self._dll = ctypes.CDLL(str(dll_path))
-        self._dll.tm2_bleed_transparent_rgb.argtypes = [
-            ctypes.c_void_p, ctypes.c_int, ctypes.c_int, ctypes.c_int
-        ]
-        self._dll.tm2_bleed_transparent_rgb.restype = None
-        self._dll.tm2_finish_sprite.argtypes = [
-            ctypes.c_void_p, ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_int
-        ]
-        self._dll.tm2_finish_sprite.restype = None
+        self._dll = None
+        if dll_path.is_file():
+            try:
+                dll = ctypes.CDLL(str(dll_path))
+                dll.tm2_bleed_transparent_rgb.argtypes = [
+                    ctypes.c_void_p, ctypes.c_int, ctypes.c_int, ctypes.c_int
+                ]
+                dll.tm2_bleed_transparent_rgb.restype = None
+                self._dll = dll
+            except OSError:
+                self._dll = None
 
-    def bleed_rgba(self, rgba: np.ndarray, max_passes: int = 20) -> np.ndarray:
+    def bleed_rgba(self, rgba: np.ndarray, max_passes: int = 16) -> np.ndarray:
         arr = np.ascontiguousarray(rgba, dtype=np.uint8).copy()
         h, w, _ = arr.shape
-        if w > 0 and h > 0:
+        if w <= 0 or h <= 0:
+            return arr
+        if self._dll is not None:
             self._dll.tm2_bleed_transparent_rgb(arr.ctypes.data, int(w), int(h), int(max_passes))
+            return arr
+        # Pure-NumPy 8-neighbor BFS bleed fallback
+        alpha = arr[:, :, 3]
+        valid = alpha > 8
+        if valid.all() or not valid.any():
+            return arr
+        rgb = arr[:, :, :3].astype(np.float32)
+        for _ in range(max_passes):
+            if valid.all():
+                break
+            acc = np.zeros_like(rgb)
+            cnt = np.zeros(valid.shape, dtype=np.float32)
+            for dy in (-1, 0, 1):
+                for dx in (-1, 0, 1):
+                    if dy == 0 and dx == 0:
+                        continue
+                    ys0, ys1 = max(0, -dy), min(h, h - dy)
+                    xs0, xs1 = max(0, -dx), min(w, w - dx)
+                    yd0, yd1 = max(0, dy), min(h, h + dy)
+                    xd0, xd1 = max(0, dx), min(w, w + dx)
+                    v = valid[ys0:ys1, xs0:xs1]
+                    acc[yd0:yd1, xd0:xd1] += rgb[ys0:ys1, xs0:xs1] * v[:, :, None]
+                    cnt[yd0:yd1, xd0:xd1] += v
+            fill = (~valid) & (cnt > 0)
+            if not fill.any():
+                break
+            rgb[fill] = acc[fill] / cnt[fill, None]
+            valid |= fill
+        arr[:, :, :3] = np.clip(np.round(rgb), 0, 255).astype(np.uint8)
         return arr
-
-    def finish_sprite(self, rgba: np.ndarray, is_icon: bool, is_extra: bool = False) -> np.ndarray:
-        arr = np.ascontiguousarray(rgba, dtype=np.uint8).copy()
-        h, w, _ = arr.shape
-        if w > 0 and h > 0:
-            self._dll.tm2_finish_sprite(
-                arr.ctypes.data,
-                int(w),
-                int(h),
-                1 if is_icon else 0,
-                1 if is_extra else 0,
-            )
-        return arr
-
-
-# ---------------------------------------------------------------------------
-# NVIDIA Vulkan ICD discovery (matches TM2 upscaler_sidecar.rs)
-# ---------------------------------------------------------------------------
-def find_nvidia_vulkan_icd() -> str | None:
-    repo = pathlib.Path(r"C:\Windows\System32\DriverStore\FileRepository")
-    if repo.is_dir():
-        try:
-            for entry in repo.iterdir():
-                if entry.is_dir() and entry.name.lower().startswith("nv"):
-                    cand = entry / "nv-vk64.json"
-                    if cand.is_file():
-                        return str(cand)
-        except OSError:
-            pass
-    fallback = pathlib.Path(r"C:\Windows\System32\nv-vk64.json")
-    return str(fallback) if fallback.is_file() else None
-
-
-def make_vulkan_env(nvidia_icd: str | None) -> dict[str, str]:
-    env = os.environ.copy()
-    env["VK_LOADER_LAYERS_DISABLE"] = "~implicit~*"
-    if nvidia_icd:
-        env["VK_ICD_FILENAMES"] = nvidia_icd
-        env["VK_DRIVER_FILES"] = nvidia_icd
-    return env
-
-
-# ---------------------------------------------------------------------------
-# Padding & Preparation Helpers (TM2 0.5.1 exact semantics)
-# ---------------------------------------------------------------------------
-def pad_replicate_align8(arr: np.ndarray, pad: int = UPSCALE_EDGE_PAD, wrap_x: bool = False) -> np.ndarray:
-    h, w, _ = arr.shape
-    out_w = w + pad * 2
-    out_h = h + pad * 2
-    if out_w % 8 != 0:
-        out_w += 8 - (out_w % 8)
-    if out_h % 8 != 0:
-        out_h += 8 - (out_h % 8)
-    pad_right = out_w - w - pad
-    pad_bottom = out_h - h - pad
-    if wrap_x:
-        # Seamless horizontal tiling for GD backgrounds/grounds/foregrounds; clamp vertically.
-        x_padded = np.pad(arr, ((0, 0), (pad, pad_right), (0, 0)), mode="wrap")
-        return np.pad(x_padded, ((pad, pad_bottom), (0, 0), (0, 0)), mode="edge")
-    return np.pad(arr, ((pad, pad_bottom), (pad, pad_right), (0, 0)), mode="edge")
 
 
 def bleed_clamped_rects(
-    tm2: Tm2FinishLib,
+    bleeder: FastBleedLib,
     rgba: np.ndarray,
     rects: list[tuple[int, int, int, int]],
     passes: int = 4,
@@ -218,216 +192,287 @@ def bleed_clamped_rects(
         a = sub[:, :, 3]
         if int(a.min()) > 8 or int(a.max()) <= 8:
             continue
-        out[y0:y1, x0:x1, :] = tm2.bleed_rgba(sub, max_passes=passes)
-    # 1px outer gutter bleed for clean mipmap borders
-    return tm2.bleed_rgba(out, max_passes=1)
+        out[y0:y1, x0:x1, :] = bleeder.bleed_rgba(sub, max_passes=passes)
+    return bleeder.bleed_rgba(out, max_passes=1)
 
 
 # ---------------------------------------------------------------------------
-# TM2 0.5.1 ncnn-Vulkan Sidecar Runner with Adaptive Bisection & Alpha Guard
+# Color / Grayscale / Constant-RGB Analysis Helpers
 # ---------------------------------------------------------------------------
-@dataclass
-class PreparedSprite:
-    key: Any
-    orig_w: int
-    orig_h: int
-    has_opaque: bool
-    fully_opaque: bool
-    prepared: np.ndarray   # padded RGBA ready for sidecar
-    wrap_x: bool = False
+def analyze_source_rgba(rgba: np.ndarray) -> tuple[bool, bool, bool, tuple[int, int, int] | None]:
+    """
+    Returns (is_empty, fully_opaque, is_grayscale, constant_rgb_or_None).
+    - constant_rgb_or_None is set when all visible pixels (alpha > 8) share virtually the same RGB
+      (e.g. pure-white GD secondary/extra icon layers), allowing us to skip the RGB neural pass.
+    """
+    alpha = rgba[:, :, 3]
+    amax = int(alpha.max())
+    if amax == 0:
+        return True, False, True, (0, 0, 0)
+    amin = int(alpha.min())
+    fully_opaque = (amin == 255)
+    vis = rgba[alpha > 8, :3]
+    if len(vis) == 0:
+        vis = rgba[alpha > 0, :3]
+    if len(vis) == 0:
+        return True, False, True, (0, 0, 0)
+
+    c_min = vis.min(axis=0).astype(int)
+    c_max = vis.max(axis=0).astype(int)
+    if int((c_max - c_min).max()) <= 2:
+        med = np.round(np.median(vis, axis=0)).astype(int)
+        const_rgb = (int(med[0]), int(med[1]), int(med[2]))
+        is_gray = (max(const_rgb) - min(const_rgb)) <= 2
+        return False, fully_opaque, is_gray, const_rgb
+
+    chroma = np.max(vis, axis=1).astype(int) - np.min(vis, axis=1).astype(int)
+    is_gray = int(chroma.max()) <= 2
+    return False, fully_opaque, is_gray, None
 
 
-class Tm2SidecarRunner:
-    def __init__(
-        self,
-        tm2: Tm2FinishLib,
-        work_root: pathlib.Path,
-        cpu_pool: ThreadPoolExecutor,
-        waifu2x_tile: int = 200,
-        realesrgan_tile: int = 128,
-    ):
-        self.tm2 = tm2
-        self.work_root = work_root
-        self.work_root.mkdir(parents=True, exist_ok=True)
-        self.cpu_pool = cpu_pool
-        self.waifu2x_tile = waifu2x_tile
-        self.realesrgan_tile = realesrgan_tile
-        self.nvidia_icd = find_nvidia_vulkan_icd()
-        self.env = make_vulkan_env(self.nvidia_icd)
-        self._batch_seq = 0
-        self.alpha_retries = 0
-        self.bisect_retries = 0
+def enforce_grayscale_rgb(rgb: np.ndarray) -> np.ndarray:
+    luma = np.clip(
+        np.round(0.299 * rgb[:, :, 0] + 0.587 * rgb[:, :, 1] + 0.114 * rgb[:, :, 2]),
+        0,
+        255,
+    ).astype(np.uint8)
+    return np.stack([luma, luma, luma], axis=-1)
 
-        if not REALESRGAN_EXE.is_file() or not REALESRGAN_MODELS.is_dir():
-            raise FileNotFoundError(f"Missing Real-ESRGAN sidecar under {BIN_DIR / 'realesrgan'}")
-        if not WAIFU2X_EXE.is_file() or not WAIFU2X_MODELS.is_dir():
-            raise FileNotFoundError(f"Missing Waifu2x sidecar under {BIN_DIR / 'waifu2x'}")
 
-    def _run_cli(
-        self,
-        engine: str,
-        in_path: pathlib.Path,
-        out_path: pathlib.Path,
-        tile: int | None = None,
-        gpu_id: int = 0,
-        threads: str | None = None,
-    ) -> None:
-        if engine == "realesrgan":
-            t = self.realesrgan_tile if tile is None else tile
-            j = ("1:1:1" if gpu_id < 0 else "1:2:2") if threads is None else threads
-            cmd = [
-                str(REALESRGAN_EXE),
-                "-i", str(in_path),
-                "-o", str(out_path),
-                "-s", "4",
-                "-j", j,
-                "-f", "png",
-                "-g", str(gpu_id),
-                "-t", str(t),
-                "-n", "realesr-animevideov3",
-                "-m", str(REALESRGAN_MODELS),
-            ]
-            cwd = str(REALESRGAN_EXE.parent)
+def pad_for_model(arr: np.ndarray, pad: int = UPSCALE_EDGE_PAD, wrap_x: bool = False) -> np.ndarray:
+    if wrap_x:
+        x_pad = np.pad(arr, ((0, 0), (pad, pad), (0, 0)), mode="wrap")
+        return np.pad(x_pad, ((pad, pad), (0, 0), (0, 0)), mode="edge")
+    return np.pad(arr, ((pad, pad), (pad, pad), (0, 0)), mode="edge")
+
+
+# ---------------------------------------------------------------------------
+# Spandrel PyTorch CUDA Engine for StarSample V2.0 (HQ HAT & V2 ESRGAN)
+# ---------------------------------------------------------------------------
+def ensure_weight(path: pathlib.Path, url: str) -> pathlib.Path:
+    if path.is_file() and path.stat().st_size > 1_000_000:
+        return path
+    path.parent.mkdir(parents=True, exist_ok=True)
+    print(f"[ExtraHigh] Downloading {path.name} ...", flush=True)
+    req = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0"})
+    with urllib.request.urlopen(req, timeout=120) as resp:
+        data = resp.read()
+    tmp = path.with_suffix(".tmp")
+    tmp.write_bytes(data)
+    os.replace(tmp, path)
+    print(f"[ExtraHigh] Downloaded {path.name} ({len(data) / 1e6:.1f} MB)", flush=True)
+    return path
+
+
+class StarSampleEngine:
+    """
+    Loads one StarSample V2.0 model at a time on CUDA and upscales arbitrary HxWx3 uint8 arrays
+    with:
+      - Exact HAT window-size alignment (multiple of 16)
+      - Smooth linear-feathered overlapping tiling for large images (zero tile seams!)
+      - Fast constant-tile bypass (empty/solid tiles take 0 ms)
+      - Proper precision: bfloat16 for HAT (prevents FP16 attention overflow), float16 for ESRGAN
+    """
+
+    def __init__(self, device: torch.device | None = None):
+        if device is None:
+            device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+        self.device = device
+        if self.device.type == "cuda":
+            # Keep cudnn.benchmark OFF: sprite sheets contain hundreds of distinct (H, W) shapes,
+            # and per-shape cuDNN autotuning across 100+ Conv2d layers stalls ESRGAN 50x.
+            torch.backends.cudnn.benchmark = False
+        self._active_name: str | None = None
+        self._model: torch.nn.Module | None = None
+        self._dtype: torch.dtype = torch.float32
+        self._tile_size: int = 256
+        self._tile_overlap: int = 32
+        self._align: int = 16
+        self.gpu_passes: int = 0
+        self.skipped_const_passes: int = 0
+
+    def load(self, variant: str) -> None:
+        """variant: 'hq' (2x_StarSample_V2.0_HQ HAT) or 'v2' (2x_StarSample_V2.0 ESRGAN)."""
+        if self._active_name == variant and self._model is not None:
+            return
+        self.unload()
+        if variant == "hq":
+            wpath = ensure_weight(STARSAMPLE_HQ_PATH, STARSAMPLE_HQ_URL)
+            dtype = torch.bfloat16 if self.device.type == "cuda" else torch.float32
+            tile_size = 256
+            tile_overlap = 32
+            align = 16
+        elif variant == "v2":
+            wpath = ensure_weight(STARSAMPLE_V2_PATH, STARSAMPLE_V2_URL)
+            dtype = torch.float16 if self.device.type == "cuda" else torch.float32
+            tile_size = 512
+            tile_overlap = 32
+            align = 4
         else:
-            t = self.waifu2x_tile if tile is None else tile
-            j = ("1:1:1" if gpu_id < 0 else "1:2:2") if threads is None else threads
-            cmd = [
-                str(WAIFU2X_EXE),
-                "-i", str(in_path),
-                "-o", str(out_path),
-                "-s", "2",
-                "-j", j,
-                "-f", "png",
-                "-g", str(gpu_id),
-                "-t", str(t),
-                "-n", "-1",
-                "-m", str(WAIFU2X_MODELS),
-            ]
-            cwd = str(WAIFU2X_EXE.parent)
+            raise ValueError(f"Unknown StarSample variant: {variant}")
 
-        res = subprocess.run(cmd, env=self.env, capture_output=True, text=True, cwd=cwd)
-        blob = (res.stderr + "\n" + res.stdout).lower()
-        if res.returncode != 0 or any(
-            err in blob
-            for err in ("vkqueuesubmit failed", "vkwaitforfences failed", "device lost", "vk_error_device_lost")
-        ):
-            raise RuntimeError(
-                f"{engine} failed (rc={res.returncode}, tile={t}, gpu={gpu_id}): "
-                f"{res.stderr.strip()[:400]}"
-            )
-
-    def _decode_crop_fit(
-        self,
-        out_png: pathlib.Path,
-        item: PreparedSprite,
-        native_scale: int,
-    ) -> np.ndarray:
-        with Image.open(out_png) as im:
-            up = im.convert("RGBA")
-            crop_off = UPSCALE_EDGE_PAD * native_scale
-            ew = item.orig_w * native_scale
-            eh = item.orig_h * native_scale
-            if up.width < crop_off + ew or up.height < crop_off + eh:
-                raise RuntimeError(
-                    f"Output {out_png.name} too small ({up.width}x{up.height}) for {item.orig_w}x{item.orig_h}@{native_scale}x"
-                )
-            cropped = up.crop((crop_off, crop_off, crop_off + ew, crop_off + eh))
-            if native_scale == 4:
-                # Same triangle filter as TM2's FilterType::Triangle (Pillow also weights colours by alpha)
-                cropped = cropped.resize((item.orig_w * 2, item.orig_h * 2), Image.Resampling.BILINEAR)
-            arr = np.array(cropped, dtype=np.uint8, copy=True)
-
-        if item.fully_opaque:
-            arr[:, :, 3] = 255
-        return arr
-
-    def _retry_single_sprite(self, item: PreparedSprite, engine: str) -> np.ndarray:
-        """Safe single-sprite retry ladder (alternate tile sizes -> CPU fallback)."""
-        native_scale = 4 if engine == "realesrgan" else 2
-        self._batch_seq += 1
-        sdir = self.work_root / f"retry_{self._batch_seq:05d}"
-        sdir.mkdir(parents=True, exist_ok=True)
-        inp = sdir / "in.png"
-        outp = sdir / "out.png"
-        Image.fromarray(item.prepared, mode="RGBA").save(inp, format="PNG", compress_level=1)
-
-        attempts = (
-            [(128, 0, "1:1:1"), (64, 0, "1:1:1"), (128, -1, "1:1:1")]
-            if engine == "realesrgan"
-            else [(128, 0, "1:1:1"), (64, 0, "1:1:1"), (200, -1, "1:1:1")]
+        t0 = time.perf_counter()
+        desc = spandrel.ModelLoader(device=self.device).load_from_file(wpath)
+        model = desc.model.eval().to(device=self.device, dtype=dtype)
+        self._active_name = variant
+        self._model = model
+        self._dtype = dtype
+        self._tile_size = tile_size
+        self._tile_overlap = tile_overlap
+        self._align = align
+        print(
+            f"[ExtraHigh] Loaded {wpath.name} ({variant}, {dtype}, tile={tile_size}) "
+            f"on {self.device} in {time.perf_counter() - t0:.2f}s",
+            flush=True,
         )
-        last_err: Exception | None = None
-        try:
-            for tile, gpu_id, threads in attempts:
-                if outp.exists():
-                    outp.unlink()
-                try:
-                    self._run_cli(engine, inp, outp, tile=tile, gpu_id=gpu_id, threads=threads)
-                    if not outp.is_file():
-                        raise RuntimeError("Missing sidecar output")
-                    arr = self._decode_crop_fit(outp, item, native_scale)
-                    if item.has_opaque and int(arr[:, :, 3].max()) == 0:
-                        raise RuntimeError(f"Zeroed alpha output on retry (tile={tile}, gpu={gpu_id})")
-                    return arr
-                except Exception as e:
-                    last_err = e
-            raise RuntimeError(f"All single-sprite retries failed for {item.key}: {last_err}")
-        finally:
-            shutil.rmtree(sdir, ignore_errors=True)
 
-    def upscale_batch(self, items: list[PreparedSprite], engine: str) -> dict[Any, np.ndarray]:
-        if not items:
-            return {}
-        native_scale = 4 if engine == "realesrgan" else 2
-        self._batch_seq += 1
-        bdir = self.work_root / f"b_{self._batch_seq:05d}"
-        in_dir = bdir / "in"
-        out_dir = bdir / "out"
-        in_dir.mkdir(parents=True, exist_ok=True)
-        out_dir.mkdir(parents=True, exist_ok=True)
+    def unload(self) -> None:
+        self._model = None
+        self._active_name = None
+        if self.device.type == "cuda":
+            torch.cuda.empty_cache()
 
-        def _save_input(pair: tuple[int, PreparedSprite]) -> None:
-            idx, it = pair
-            Image.fromarray(it.prepared, mode="RGBA").save(
-                in_dir / f"{idx:06d}.png", format="PNG", compress_level=1
-            )
+    def _infer_tensor_tile(self, rgb_u8: np.ndarray) -> np.ndarray:
+        """Infer a single tile HxWx3 uint8 -> (2H)x(2W)x3 uint8, aligning dims to self._align."""
+        assert self._model is not None
+        h, w, _ = rgb_u8.shape
+        # Instant bypass for completely uniform tiles (e.g. solid transparent/white/black regions)
+        if int(rgb_u8.max()) == int(rgb_u8.min()):
+            self.skipped_const_passes += 1
+            return np.full((h * 2, w * 2, 3), rgb_u8[0, 0, 0], dtype=np.uint8)
+        if np.all(rgb_u8 == rgb_u8[0:1, 0:1, :]):
+            self.skipped_const_passes += 1
+            return np.broadcast_to(rgb_u8[0:1, 0:1, :], (h * 2, w * 2, 3)).copy()
 
-        try:
-            list(self.cpu_pool.map(_save_input, enumerate(items)))
-            self._run_cli(engine, in_dir, out_dir)
+        eh = (self._align - (h % self._align)) % self._align
+        ew = (self._align - (w % self._align)) % self._align
+        inp = np.pad(rgb_u8, ((0, eh), (0, ew), (0, 0)), mode="edge") if (eh or ew) else rgb_u8
 
-            def _load_one(pair: tuple[int, PreparedSprite]) -> tuple[int, np.ndarray | None]:
-                idx, it = pair
-                op = out_dir / f"{idx:06d}.png"
-                if not op.is_file():
-                    return idx, None
-                arr = self._decode_crop_fit(op, it, native_scale)
-                if it.has_opaque and int(arr[:, :, 3].max()) == 0:
-                    return idx, None
-                return idx, arr
+        t = torch.from_numpy(np.ascontiguousarray(inp)).to(device=self.device, dtype=self._dtype)
+        t = t.div_(255.0).permute(2, 0, 1).unsqueeze(0)
+        with torch.inference_mode():
+            out = self._model(t)
+            out = out.squeeze(0).float().clamp_(0.0, 1.0).mul_(255.0).round_().byte()
+            out_np = out.permute(1, 2, 0).cpu().numpy()
+        self.gpu_passes += 1
+        return out_np[: h * 2, : w * 2, :]
 
-            decoded = list(self.cpu_pool.map(_load_one, enumerate(items)))
-            results: dict[Any, np.ndarray] = {}
-            for idx, arr in decoded:
-                it = items[idx]
-                if arr is None:
-                    self.alpha_retries += 1
-                    arr = self._retry_single_sprite(it, engine)
-                results[it.key] = arr
-            return results
-        except Exception:
-            shutil.rmtree(bdir, ignore_errors=True)
-            if len(items) == 1:
-                self.alpha_retries += 1
-                return {items[0].key: self._retry_single_sprite(items[0], engine)}
-            self.bisect_retries += 1
-            mid = len(items) // 2
-            res_a = self.upscale_batch(items[:mid], engine)
-            res_b = self.upscale_batch(items[mid:], engine)
-            res_a.update(res_b)
-            return res_a
-        finally:
-            shutil.rmtree(bdir, ignore_errors=True)
+    def upscale_rgb_2x(self, rgb_u8: np.ndarray, wrap_x: bool = False) -> np.ndarray:
+        """
+        Upscales HxWx3 uint8 -> (2H)x(2W)x3 uint8 using border padding and (when larger than
+        tile_size) linear-feathered overlapping tiles for zero seams.
+        """
+        h, w, _ = rgb_u8.shape
+        padded = pad_for_model(rgb_u8, UPSCALE_EDGE_PAD, wrap_x=wrap_x)
+        ph, pw, _ = padded.shape
+        off = UPSCALE_EDGE_PAD * 2
+
+        if ph <= self._tile_size and pw <= self._tile_size:
+            up = self._infer_tensor_tile(padded)
+            return up[off : off + h * 2, off : off + w * 2, :]
+
+        tile = self._tile_size
+        ov = self._tile_overlap
+        stride = tile - ov
+
+        def _tile_starts(length: int) -> list[int]:
+            if length <= tile:
+                return [0]
+            starts = list(range(0, length - tile, stride))
+            if not starts or starts[-1] + tile < length:
+                starts.append(length - tile)
+            return starts
+
+        ys = _tile_starts(ph)
+        xs = _tile_starts(pw)
+
+        acc = np.zeros((ph * 2, pw * 2, 3), dtype=np.float32)
+        wsum = np.zeros((ph * 2, pw * 2, 1), dtype=np.float32)
+
+        def _axis_weight(length: int, has_prev: bool, has_next: bool, ramp: int) -> np.ndarray:
+            w1d = np.ones(length, dtype=np.float32)
+            r = min(ramp, length // 2)
+            if r > 0:
+                if has_prev:
+                    w1d[:r] = np.linspace(0.0, 1.0, r, endpoint=False, dtype=np.float32) + (0.5 / r)
+                if has_next:
+                    w1d[-r:] = np.linspace(1.0, 0.0, r, endpoint=False, dtype=np.float32) + (0.5 / r)
+            return w1d
+
+        ramp_2x = ov * 2
+        for yi, y0 in enumerate(ys):
+            y1 = min(ph, y0 + tile)
+            wy = _axis_weight((y1 - y0) * 2, yi > 0, yi + 1 < len(ys), ramp_2x)
+            for xi, x0 in enumerate(xs):
+                x1 = min(pw, x0 + tile)
+                wx = _axis_weight((x1 - x0) * 2, xi > 0, xi + 1 < len(xs), ramp_2x)
+                sub = padded[y0:y1, x0:x1, :]
+                sub_up = self._infer_tensor_tile(sub).astype(np.float32)
+                wt = (wy[:, None] * wx[None, :])[:, :, None]
+                acc[y0 * 2 : y1 * 2, x0 * 2 : x1 * 2, :] += sub_up * wt
+                wsum[y0 * 2 : y1 * 2, x0 * 2 : x1 * 2, :] += wt
+
+        merged = np.clip(np.round(acc / np.maximum(wsum, 1e-6)), 0, 255).astype(np.uint8)
+        return merged[off : off + h * 2, off : off + w * 2, :]
+
+    def upscale_rgba_2x(
+        self,
+        rgba: np.ndarray,
+        bleeder: FastBleedLib,
+        wrap_x: bool = False,
+        pre_bled: bool = False,
+    ) -> np.ndarray:
+        """
+        Full clean RGBA 2x upscaling:
+          1. Empty sprites -> instant zeros.
+          2. Constant-RGB sprites -> skip RGB pass, run AI only on Alpha.
+          3. Non-constant sprites -> bleed transparent RGB, run AI on RGB, run AI on Alpha (unless fully opaque).
+          4. Automatic grayscale lock when source is achromatic -> 0 colored outline pixels.
+          5. Clean RGB bleed into alpha==0 pixels -> zero OpenGL linear-filtering halos.
+        """
+        h, w, _ = rgba.shape
+        is_empty, fully_opaque, is_gray, const_rgb = analyze_source_rgba(rgba)
+        if is_empty:
+            return np.zeros((h * 2, w * 2, 4), dtype=np.uint8)
+
+        if const_rgb is not None:
+            rgb_2x = np.empty((h * 2, w * 2, 3), dtype=np.uint8)
+            rgb_2x[:, :, 0] = const_rgb[0]
+            rgb_2x[:, :, 1] = const_rgb[1]
+            rgb_2x[:, :, 2] = const_rgb[2]
+        else:
+            if fully_opaque or pre_bled:
+                rgb_in = rgba[:, :, :3]
+            else:
+                rgb_in = bleeder.bleed_rgba(rgba, max_passes=16)[:, :, :3]
+            rgb_2x = self.upscale_rgb_2x(rgb_in, wrap_x=wrap_x)
+            if is_gray:
+                rgb_2x = enforce_grayscale_rgb(rgb_2x)
+
+        if fully_opaque:
+            alpha_2x = np.full((h * 2, w * 2), 255, dtype=np.uint8)
+        else:
+            a3 = np.repeat(rgba[:, :, 3:4], 3, axis=2)
+            a_up = self.upscale_rgb_2x(a3, wrap_x=wrap_x)
+            alpha_2x = np.clip(
+                np.round(0.299 * a_up[:, :, 0] + 0.587 * a_up[:, :, 1] + 0.114 * a_up[:, :, 2]),
+                0,
+                255,
+            ).astype(np.uint8)
+            # Clean tiny AI alpha floor noise so truly empty pixels stay 0
+            alpha_2x[alpha_2x <= 2] = 0
+
+        out = np.empty((h * 2, w * 2, 4), dtype=np.uint8)
+        out[:, :, :3] = rgb_2x
+        out[:, :, 3] = alpha_2x
+
+        if not fully_opaque and const_rgb is None:
+            # Bleed clean RGB into alpha==0 pixels so bilinear/mipmap filtering never picks up fringe
+            zero_a = alpha_2x == 0
+            if zero_a.any() and (~zero_a).any():
+                bled_out = bleeder.bleed_rgba(out, max_passes=2 if pre_bled else 6)
+                out[zero_a, :3] = bled_out[zero_a, :3]
+        return out
 
 
 # ---------------------------------------------------------------------------
@@ -501,6 +546,18 @@ def parse_plist_frames(plist_path: pathlib.Path) -> list[PlistFrame]:
     return out
 
 
+_FNT_INT_FIELDS = {
+    "info": {"size"},
+    "common": {"lineHeight", "base", "scaleW", "scaleH"},
+    "char": {"x", "y", "width", "height", "xoffset", "yoffset", "xadvance"},
+    "kerning": {"amount"},
+}
+_FNT_CSV_FIELDS = {
+    "info": {"padding", "spacing"},
+}
+_FNT_KV_RE = re.compile(r'(\w+)=("[^"]*"|\S+)')
+
+
 def extract_fnt_glyph_rects(fnt_path: pathlib.Path) -> list[tuple[int, int, int, int]]:
     rects: list[tuple[int, int, int, int]] = []
     try:
@@ -512,7 +569,10 @@ def extract_fnt_glyph_rects(fnt_path: pathlib.Path) -> list[tuple[int, int, int,
             continue
         kv = dict(_FNT_KV_RE.findall(line))
         try:
-            x = int(kv["x"]); y = int(kv["y"]); w = int(kv["width"]); h = int(kv["height"])
+            x = int(kv["x"])
+            y = int(kv["y"])
+            w = int(kv["width"])
+            h = int(kv["height"])
             if w > 0 and h > 0:
                 rects.append((x, y, w, h))
         except (KeyError, ValueError):
@@ -547,18 +607,6 @@ def scale_plist_2x(src_plist: pathlib.Path, dst_plist: pathlib.Path) -> bool:
     with open(dst_plist, "wb") as f:
         plistlib.dump(data, f, fmt=plistlib.FMT_XML, sort_keys=False)
     return True
-
-
-_FNT_INT_FIELDS = {
-    "info": {"size"},
-    "common": {"lineHeight", "base", "scaleW", "scaleH"},
-    "char": {"x", "y", "width", "height", "xoffset", "yoffset", "xadvance"},
-    "kerning": {"amount"},
-}
-_FNT_CSV_FIELDS = {
-    "info": {"padding", "spacing"},
-}
-_FNT_KV_RE = re.compile(r'(\w+)=("[^"]*"|\S+)')
 
 
 def scale_fnt_2x(src_fnt: pathlib.Path, dst_fnt: pathlib.Path) -> bool:
@@ -644,12 +692,6 @@ def is_icon_glow_frame(frame_name: str) -> bool:
     leaf = frame_name.rsplit("/", 1)[-1].rsplit("\\", 1)[-1].lower()
     stem = leaf[:-4] if leaf.endswith(".png") else leaf
     return stem.endswith("_glow_001") or stem.endswith("_glow")
-
-
-def is_icon_extra_frame(frame_name: str) -> bool:
-    leaf = frame_name.rsplit("/", 1)[-1].rsplit("\\", 1)[-1].lower()
-    stem = leaf[:-4] if leaf.endswith(".png") else leaf
-    return stem.endswith("_extra_001")
 
 
 def discover_assets(
@@ -760,23 +802,34 @@ def save_png(arr: np.ndarray, dst_path: pathlib.Path, compress_level: int = 4) -
     tmp_path = dst_path.with_suffix(".tmp.png")
     im = Image.fromarray(arr, mode="RGBA")
     im.save(tmp_path, format="PNG", compress_level=compress_level)
-    os.replace(tmp_path, dst_path)
+    for attempt in range(12):
+        try:
+            os.replace(tmp_path, dst_path)
+            return
+        except PermissionError:
+            if attempt == 11:
+                raise
+            time.sleep(0.05 * (attempt + 1))
 
 
-def write_pack_metadata(dst_root: pathlib.Path) -> None:
+def write_pack_metadata(dst_root: pathlib.Path, mode: str) -> None:
+    model_desc = (
+        "2x-StarSample-V2-HQ (HAT Transformer) across all vector/UI/font/BG textures"
+        if mode == "hq"
+        else "2x-StarSample-V2-HQ (HAT Transformer) for all icons and 2x-StarSample-V2 (ESRGAN) for UI/menus/fonts/BGs"
+    )
     pack_json = {
         "textureldr": "1.12.0",
         "name": "Vanilla Extra High (8x)",
         "id": "snix.vanilla_extra_high",
-        "version": "1.1.0",
+        "version": "2.0.0",
         "author": "Snix",
         "description": (
-            "8x (-xuhd) vanilla Geometry Dash textures generated with the Texture-Manager-2 (0.5.1) "
-            "split pipeline (Real-ESRGAN AnimeVideo v3 + contour AA for icons, Waifu2x CUNet + bimodal sharpen for UI/menus)."
+            f"8x (-xuhd) vanilla Geometry Dash textures generated with {model_desc}, "
+            "separate AI alpha upscaling, zero-chroma grayscale locking, and vanilla-matched 2 px gutter extrusion."
         ),
     }
     (dst_root / "pack.json").write_text(json.dumps(pack_json, indent=4) + "\n", encoding="utf-8")
-    # Remove any stale GJ_GameSheetIcons-xuhd.* from older builds
     for stale in ("GJ_GameSheetIcons-xuhd.png", "GJ_GameSheetIcons-xuhd.plist"):
         sp = dst_root / stale
         if sp.exists():
@@ -789,7 +842,7 @@ def write_pack_metadata(dst_root: pathlib.Path) -> None:
 
 
 # ---------------------------------------------------------------------------
-# Sprite-sheet split -> batch AI -> parallel C++ TM2 finish -> exact 2x re-pack
+# Sprite-sheet frame extraction, packing, and vanilla-matched gutter extrusion
 # ---------------------------------------------------------------------------
 def _extract_upright_frame(sheet_rgba: np.ndarray, fr: PlistFrame) -> np.ndarray:
     sh, sw, _ = sheet_rgba.shape
@@ -803,7 +856,6 @@ def _extract_upright_frame(sheet_rgba: np.ndarray, fr: PlistFrame) -> np.ndarray
         padded[: patch.shape[0], : patch.shape[1], :] = patch
         patch = padded
     if fr.rotated:
-        # Cocos2d rotated frames are stored 90 deg CW -> np.rot90(k=1) restores upright (90 deg CCW)
         return np.ascontiguousarray(np.rot90(patch, k=1))
     return np.ascontiguousarray(patch)
 
@@ -822,10 +874,6 @@ def _paste_frame_2x(canvas: np.ndarray, upright_2x: np.ndarray, fr: PlistFrame) 
 def _frame_ring(
     rect: tuple[int, int, int, int], dist: int, sheet_w: int, sheet_h: int
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
-    """
-    Pixels exactly `dist` px outside `rect` (corners included) that lie on the sheet, plus the
-    nearest pixel inside `rect` for each one. Returns (ring_y, ring_x, edge_y, edge_x).
-    """
     x, y, w, h = rect
     xs = np.arange(x - dist, x + w + dist)
     ys = np.arange(y - dist + 1, y + h + dist - 1)
@@ -837,7 +885,6 @@ def _frame_ring(
 
 
 def _on_sheet_rects(frames: list[PlistFrame], sheet_w: int, sheet_h: int) -> list[tuple[int, int, int, int]]:
-    """Unique atlas rects, clipped to the sheet."""
     rects: dict[tuple[int, int, int, int], None] = {}
     for fr in frames:
         x0, y0 = max(0, fr.x), max(0, fr.y)
@@ -855,13 +902,6 @@ def _frame_mask(rects: list[tuple[int, int, int, int]], sheet_w: int, sheet_h: i
 
 
 def find_extruded_rects(src_rgba: np.ndarray, frames: list[PlistFrame]) -> list[tuple[int, int, int, int]]:
-    """
-    Atlas rects whose edge pixels the source sheet repeats in the 1 px gutter around them.
-
-    Vanilla sheets do this per frame for all visible edges or not at all, so most of the frame's
-    non-transparent edge continuing into the gutter is a clear yes. (RGBA4444-dithered sheets can
-    lose single faint pixels, so an exact match is not required.)
-    """
     sh, sw, _ = src_rgba.shape
     rects = _on_sheet_rects(frames, sw, sh)
     inside = _frame_mask(rects, sw, sh)
@@ -871,7 +911,6 @@ def find_extruded_rects(src_rgba: np.ndarray, frames: list[PlistFrame]) -> list[
         ry, rx, ey, ex = _frame_ring(rect, 1, sw, sh)
         gutter = ~inside[ry, rx]
         edge_visible = (alpha[ey, ex] > 0) & gutter
-        # Judge by clearly visible edge pixels when there are any, else by the faint ones.
         solid = edge_visible & (alpha[ey, ex] >= 64)
         judged = solid if solid.any() else edge_visible
         total = int(np.count_nonzero(judged))
@@ -881,11 +920,6 @@ def find_extruded_rects(src_rgba: np.ndarray, frames: list[PlistFrame]) -> list[
 
 
 def extrude_frame_gutters(canvas: np.ndarray, src_rgba: np.ndarray, frames: list[PlistFrame]) -> int:
-    """
-    Repeats frame edges `GUTTER_EXTRUDE_PX` px into the gutters of the 2x `canvas`, for exactly the
-    frames where the 1x source sheet does it. Never writes inside any frame's rect, and where two
-    borders meet the nearer frame wins. Returns the number of extruded frames.
-    """
     sh, sw, _ = src_rgba.shape
     ch, cw, _ = canvas.shape
     if (ch, cw) != (sh * 2, sw * 2):
@@ -904,12 +938,12 @@ def extrude_frame_gutters(canvas: np.ndarray, src_rgba: np.ndarray, frames: list
     return len(extruded)
 
 
-def upscale_glow_lanczos_2x(tm2: Tm2FinishLib, upright: np.ndarray) -> np.ndarray:
+def upscale_glow_lanczos_2x(bleeder: FastBleedLib, upright: np.ndarray) -> np.ndarray:
     h, w, _ = upright.shape
     alpha = upright[:, :, 3]
     if int(alpha.max()) == 0:
         return np.zeros((h * 2, w * 2, 4), dtype=np.uint8)
-    bled = tm2.bleed_rgba(upright, max_passes=6)
+    bled = bleeder.bleed_rgba(upright, max_passes=6)
     rgb_2x = np.asarray(
         Image.fromarray(bled[:, :, :3], mode="RGB").resize((w * 2, h * 2), Image.Resampling.LANCZOS),
         dtype=np.uint8,
@@ -921,186 +955,28 @@ def upscale_glow_lanczos_2x(tm2: Tm2FinishLib, upright: np.ndarray) -> np.ndarra
     out = np.empty((h * 2, w * 2, 4), dtype=np.uint8)
     out[:, :, :3] = rgb_2x
     out[:, :, 3] = a_2x
-    zero = a_2x <= 1
-    out[zero] = 0
+    out[a_2x <= 1] = 0
     return out
 
 
-def process_icon_sheets_batched(
+# ---------------------------------------------------------------------------
+# Category Processors
+# ---------------------------------------------------------------------------
+def process_sprite_sheets(
+    label: str,
     jobs: list[TextureJob],
-    tm2: Tm2FinishLib,
-    runner: Tm2SidecarRunner,
-    cpu_pool: ThreadPoolExecutor,
+    variant: str,
+    is_icon_group: bool,
+    engine: StarSampleEngine,
+    bleeder: FastBleedLib,
     save_pool: ThreadPoolExecutor,
     compress_level: int,
-    sprites_per_batch: int = 192,
 ) -> tuple[int, list[str]]:
     """
-    Processes icon sheets in multi-sheet groups so `realesrgan-ncnn-vulkan` keeps the
-    AnimeVideo v3 model loaded across ~192 icon frames per invocation (~10x faster!).
+    Processes icon sheets or UI/gameplay sheets sprite-by-sprite via StarSample V2.0,
+    preserving exact 2x atlas slots, rotation, Lanczos icon glows, and 2 px gutter extrusion.
     """
-    errors: list[str] = []
-    done = 0
-    t0 = time.perf_counter()
-
-    @dataclass
-    class _SheetState:
-        job: TextureJob
-        src_rgba: np.ndarray
-        frames: list[PlistFrame]
-        canvas: np.ndarray
-        frames_by_key: dict[tuple[int, int, int, int, bool], list[PlistFrame]]
-        extra_by_key: dict[tuple[int, int, int, int, bool], bool]
-
-    # Group icon sheets into super-batches of ~sprites_per_batch non-glow sprites
-    pending_sheets: list[_SheetState] = []
-    pending_ai: list[PreparedSprite] = []
-    pending_saves: list[tuple[str, Future[None]]] = []
-
-    def drain_saves(max_pending: int) -> None:
-        nonlocal done
-        while len(pending_saves) > max_pending:
-            base_rel, fut = pending_saves.pop(0)
-            try:
-                fut.result()
-                done += 1
-            except Exception as e:
-                errors.append(f"Icon save failed ({base_rel}): {e}")
-
-    def flush_group() -> None:
-        """Upscales, re-packs and saves the pending sheets. Never raises; always empties the group."""
-        if not pending_sheets:
-            return
-        # A sheet leaves this set once its save is queued; whatever is left on failure is reported.
-        unsaved = {st.job.base_rel for st in pending_sheets}
-        try:
-            if pending_ai:
-                ai_results = runner.upscale_batch(pending_ai, engine="realesrgan")
-
-                def _finish_icon_item(item: PreparedSprite) -> tuple[Any, np.ndarray]:
-                    sheet_idx, rect_key = item.key
-                    is_extra = pending_sheets[sheet_idx].extra_by_key[rect_key]
-                    fin = tm2.finish_sprite(ai_results[item.key], is_icon=True, is_extra=is_extra)
-                    return item.key, fin
-
-                finished = list(cpu_pool.map(_finish_icon_item, pending_ai))
-                for (sheet_idx, rect_key), fin_arr in finished:
-                    st = pending_sheets[sheet_idx]
-                    for fr in st.frames_by_key[rect_key]:
-                        _paste_frame_2x(st.canvas, fin_arr, fr)
-
-            for st in pending_sheets:
-                extrude_frame_gutters(st.canvas, st.src_rgba, st.frames)
-                pending_saves.append(
-                    (st.job.base_rel, save_pool.submit(save_png, st.canvas, st.job.dst_png, compress_level))
-                )
-                unsaved.discard(st.job.base_rel)
-        except Exception as e:
-            for base_rel in sorted(unsaved):
-                errors.append(f"Icon sheet failed ({base_rel}): {e}")
-        finally:
-            pending_sheets.clear()
-            pending_ai.clear()
-        drain_saves(24)
-
-    def _prepare_sheet(job: TextureJob) -> tuple[TextureJob, np.ndarray, list[PlistFrame]]:
-        with Image.open(job.src_png) as im:
-            rgba = np.array(im.convert("RGBA"), dtype=np.uint8, copy=True)
-        frames = parse_plist_frames(job.src_plist) if job.src_plist else []
-        return job, rgba, frames
-
-    # Load & prep icon sheets in chunks
-    for idx, job in enumerate(jobs, 1):
-        try:
-            _, rgba, frames = _prepare_sheet(job)
-            sh, sw, _ = rgba.shape
-            canvas = np.zeros((sh * 2, sw * 2, 4), dtype=np.uint8)
-            frames_by_key: dict[tuple[int, int, int, int, bool], list[PlistFrame]] = {}
-            extra_by_key: dict[tuple[int, int, int, int, bool], bool] = {}
-
-            for fr in frames:
-                rk = (fr.x, fr.y, fr.atlas_w, fr.atlas_h, fr.rotated)
-                frames_by_key.setdefault(rk, []).append(fr)
-                if is_icon_extra_frame(fr.name):
-                    extra_by_key[rk] = True
-                else:
-                    extra_by_key.setdefault(rk, False)
-
-            # Queue the sheet only once all of its frames are prepared, so a sheet that fails halfway
-            # is never saved with missing frames.
-            sheet_idx = len(pending_sheets)
-            sheet_ai: list[PreparedSprite] = []
-
-            for rk, fr_list in frames_by_key.items():
-                rep = fr_list[0]
-                upright = _extract_upright_frame(rgba, rep)
-                if all(is_icon_glow_frame(f.name) for f in fr_list):
-                    glow_2x = upscale_glow_lanczos_2x(tm2, upright)
-                    for fr in fr_list:
-                        _paste_frame_2x(canvas, glow_2x, fr)
-                    continue
-
-                a = upright[:, :, 3]
-                if int(a.max()) == 0:
-                    continue
-                bled = tm2.bleed_rgba(upright, max_passes=20)
-                prep = pad_replicate_align8(bled, UPSCALE_EDGE_PAD)
-                sheet_ai.append(
-                    PreparedSprite(
-                        key=(sheet_idx, rk),
-                        orig_w=upright.shape[1],
-                        orig_h=upright.shape[0],
-                        has_opaque=bool(int(a.max()) > 20),
-                        fully_opaque=bool(int(a.min()) == 255),
-                        prepared=prep,
-                    )
-                )
-
-            pending_sheets.append(
-                _SheetState(
-                    job=job,
-                    src_rgba=rgba,
-                    frames=frames,
-                    canvas=canvas,
-                    frames_by_key=frames_by_key,
-                    extra_by_key=extra_by_key,
-                )
-            )
-            pending_ai.extend(sheet_ai)
-
-            if len(pending_ai) >= sprites_per_batch:
-                flush_group()
-                elapsed = time.perf_counter() - t0
-                rate = idx / max(elapsed, 1e-6)
-                eta = (len(jobs) - idx) / max(rate, 1e-6)
-                print(
-                    f"  [Icons] {idx}/{len(jobs)} sheets ({idx/len(jobs)*100:5.1f}%) "
-                    f"| {rate:.1f} icons/s | elapsed {elapsed:.0f}s | ETA {eta:.0f}s",
-                    flush=True,
-                )
-        except Exception as e:
-            errors.append(f"Icon sheet failed ({job.base_rel}): {e}")
-
-    flush_group()
-    drain_saves(0)
-
-    print(f"  [Icons] Finished {done}/{len(jobs)} icon sheets in {time.perf_counter()-t0:.1f}s.", flush=True)
-    return done, errors
-
-
-def process_ui_sheets(
-    jobs: list[TextureJob],
-    tm2: Tm2FinishLib,
-    runner: Tm2SidecarRunner,
-    cpu_pool: ThreadPoolExecutor,
-    save_pool: ThreadPoolExecutor,
-    compress_level: int,
-    sprites_per_batch: int = 128,
-) -> tuple[int, list[str]]:
-    """
-    Processes each menu/UI/gamesheet sprite-by-sprite via Waifu2x CUNet (-t 200)
-    + TM2 bimodal edge sharpen (1.0), then re-packs into exact 2x atlas slots.
-    """
+    engine.load(variant)
     errors: list[str] = []
     done = 0
     t0 = time.perf_counter()
@@ -1114,10 +990,11 @@ def process_ui_sheets(
                 fut.result()
                 done += 1
             except Exception as e:
-                errors.append(f"UI sheet save failed ({base_rel}): {e}")
+                errors.append(f"{label} save failed ({base_rel}): {e}")
 
-    # Largest sheets first
-    ordered = sorted(jobs, key=lambda j: -j.pixels)
+    ordered = jobs if is_icon_group else sorted(jobs, key=lambda j: -j.pixels)
+    log_every = 40 if is_icon_group else 1
+
     for idx, job in enumerate(ordered, 1):
         ts = time.perf_counter()
         try:
@@ -1132,165 +1009,110 @@ def process_ui_sheets(
                 rk = (fr.x, fr.y, fr.atlas_w, fr.atlas_h, fr.rotated)
                 frames_by_key.setdefault(rk, []).append(fr)
 
-            rk_list = list(frames_by_key.keys())
-
-            def _prep_one(rk: tuple[int, int, int, int, bool]) -> PreparedSprite | None:
-                rep = frames_by_key[rk][0]
-                upright = _extract_upright_frame(rgba, rep)
-                a = upright[:, :, 3]
-                if int(a.max()) == 0:
-                    return None
-                bled = tm2.bleed_rgba(upright, max_passes=20)
-                prep = pad_replicate_align8(bled, UPSCALE_EDGE_PAD)
-                return PreparedSprite(
-                    key=rk,
-                    orig_w=upright.shape[1],
-                    orig_h=upright.shape[0],
-                    has_opaque=bool(int(a.max()) > 20),
-                    fully_opaque=bool(int(a.min()) == 255),
-                    prepared=prep,
-                )
-
-            prepped = [p for p in cpu_pool.map(_prep_one, rk_list) if p is not None]
-
-            # Run Waifu2x in chunks of `sprites_per_batch` (keep huge sprites in smaller batches for VRAM)
-            ai_results: dict[Any, np.ndarray] = {}
-            chunk: list[PreparedSprite] = []
-            chunk_mp = 0.0
-            for item in prepped:
-                mp = (item.prepared.shape[0] * item.prepared.shape[1]) / 1e6
-                if chunk and (len(chunk) >= sprites_per_batch or chunk_mp + mp > 18.0):
-                    ai_results.update(runner.upscale_batch(chunk, engine="waifu2x"))
-                    chunk = []
-                    chunk_mp = 0.0
-                chunk.append(item)
-                chunk_mp += mp
-            if chunk:
-                ai_results.update(runner.upscale_batch(chunk, engine="waifu2x"))
-
-            # Finish all sprites in parallel on CPU threads
-            def _finish_ui(item: PreparedSprite) -> tuple[Any, np.ndarray]:
-                return item.key, tm2.finish_sprite(ai_results[item.key], is_icon=False, is_extra=False)
-
-            for rk, fin_arr in cpu_pool.map(_finish_ui, prepped):
-                for fr in frames_by_key[rk]:
-                    _paste_frame_2x(canvas, fin_arr, fr)
+            ai_count = 0
+            for rk, fr_list in frames_by_key.items():
+                upright = _extract_upright_frame(rgba, fr_list[0])
+                if is_icon_group and all(is_icon_glow_frame(f.name) for f in fr_list):
+                    up_arr = upscale_glow_lanczos_2x(bleeder, upright)
+                else:
+                    up_arr = engine.upscale_rgba_2x(upright, bleeder, wrap_x=False)
+                    ai_count += 1
+                for fr in fr_list:
+                    _paste_frame_2x(canvas, up_arr, fr)
 
             extrude_frame_gutters(canvas, rgba, frames)
             pending_saves.append((job.base_rel, save_pool.submit(save_png, canvas, job.dst_png, compress_level)))
-            drain_saves(6)
+            drain_saves(12 if is_icon_group else 4)
 
-            print(
-                f"  [UI Sheet {idx}/{len(ordered)}] {job.base_rel} "
-                f"({sw}x{sh} -> {sw*2}x{sh*2}, {len(prepped)} sprites) in {time.perf_counter()-ts:.1f}s",
-                flush=True,
-            )
+            if idx % log_every == 0 or idx == len(ordered):
+                elapsed = time.perf_counter() - t0
+                rate = idx / max(elapsed, 1e-6)
+                eta = (len(ordered) - idx) / max(rate, 1e-6)
+                if is_icon_group:
+                    print(
+                        f"  [{label}] {idx}/{len(ordered)} ({idx/len(ordered)*100:5.1f}%) "
+                        f"| {rate:.2f} sheets/s | elapsed {elapsed:.0f}s | ETA {eta:.0f}s",
+                        flush=True,
+                    )
+                else:
+                    print(
+                        f"  [{label} {idx}/{len(ordered)}] {job.base_rel} "
+                        f"({sw}x{sh} -> {sw*2}x{sh*2}, {ai_count} sprites) in {time.perf_counter()-ts:.1f}s "
+                        f"(elapsed {elapsed:.0f}s)",
+                        flush=True,
+                    )
         except Exception as e:
-            errors.append(f"UI sheet failed ({job.base_rel}): {e}")
+            errors.append(f"{label} failed ({job.base_rel}): {e}")
 
     drain_saves(0)
-
-    print(f"  [UI Sheets] Finished {done}/{len(ordered)} sheets in {time.perf_counter()-t0:.1f}s.", flush=True)
+    print(f"  [{label}] Finished {done}/{len(ordered)} in {time.perf_counter()-t0:.1f}s.", flush=True)
     return done, errors
 
 
-def process_whole_waifu2x_jobs(
+def process_whole_textures(
     label: str,
     jobs: list[TextureJob],
-    tm2: Tm2FinishLib,
-    runner: Tm2SidecarRunner,
-    cpu_pool: ThreadPoolExecutor,
+    variant: str,
+    engine: StarSampleEngine,
+    bleeder: FastBleedLib,
     save_pool: ThreadPoolExecutor,
     compress_level: int,
-    max_batch_mp: float = 16.0,
-    max_batch_count: int = 32,
 ) -> tuple[int, list[str]]:
-    """Processes standalone UI textures, fonts (glyph-bleed), and seamless tiled BGs/grounds via Waifu2x."""
+    """Processes standalone UI textures, bitmap fonts (glyph-clamped bleed), and wrap-X tiled BGs."""
+    engine.load(variant)
     errors: list[str] = []
     done = 0
     t0 = time.perf_counter()
-    pending_saves: list[Future[None]] = []
-    ordered = sorted(jobs, key=lambda j: -j.pixels)
+    pending_saves: list[tuple[str, Future[None]]] = []
 
-    job_map = {j.base_rel: j for j in ordered}
-
-    def _prep_whole(job: TextureJob) -> PreparedSprite:
-        with Image.open(job.src_png) as im:
-            rgba = np.array(im.convert("RGBA"), dtype=np.uint8, copy=True)
-        a = rgba[:, :, 3]
-        fully_opaque = bool(int(a.min()) == 255)
-        has_opaque = bool(int(a.max()) > 20)
-        wrap_x = (job.category == "tiled")
-        if not fully_opaque:
-            if job.category == "font" and job.src_fnt is not None:
-                glyphs = extract_fnt_glyph_rects(job.src_fnt)
-                bled = bleed_clamped_rects(tm2, rgba, glyphs, passes=4) if glyphs else tm2.bleed_rgba(rgba, 20)
-            else:
-                bled = tm2.bleed_rgba(rgba, max_passes=20)
-        else:
-            bled = rgba
-        prep = pad_replicate_align8(bled, UPSCALE_EDGE_PAD, wrap_x=wrap_x)
-        return PreparedSprite(
-            key=job.base_rel,
-            orig_w=rgba.shape[1],
-            orig_h=rgba.shape[0],
-            has_opaque=has_opaque,
-            fully_opaque=fully_opaque,
-            prepared=prep,
-            wrap_x=wrap_x,
-        )
-
-    i = 0
-    while i < len(ordered):
-        batch_jobs: list[TextureJob] = []
-        mp_sum = 0.0
-        while i < len(ordered):
-            j = ordered[i]
-            mp = j.pixels / 1e6
-            if batch_jobs and (len(batch_jobs) >= max_batch_count or mp_sum + mp > max_batch_mp):
-                break
-            batch_jobs.append(j)
-            mp_sum += mp
-            i += 1
-
-        try:
-            prepped = list(cpu_pool.map(_prep_whole, batch_jobs))
-            ai_results = runner.upscale_batch(prepped, engine="waifu2x")
-
-            def _finish_one(item: PreparedSprite) -> tuple[TextureJob, np.ndarray]:
-                fin = tm2.finish_sprite(ai_results[item.key], is_icon=False, is_extra=False)
-                if item.fully_opaque:
-                    fin[:, :, 3] = 255
-                return job_map[item.key], fin
-
-            for job, fin_arr in cpu_pool.map(_finish_one, prepped):
-                pending_saves.append(save_pool.submit(save_png, fin_arr, job.dst_png, compress_level))
+    def drain_saves(max_pending: int) -> None:
+        nonlocal done
+        while len(pending_saves) > max_pending:
+            base_rel, fut = pending_saves.pop(0)
+            try:
+                fut.result()
                 done += 1
-            while len(pending_saves) > 12:
-                pending_saves.pop(0).result()
+            except Exception as e:
+                errors.append(f"{label} save failed ({base_rel}): {e}")
 
-            elapsed = time.perf_counter() - t0
-            print(
-                f"  [{label}] {done}/{len(ordered)} ({done/len(ordered)*100:5.1f}%) "
-                f"| elapsed {elapsed:.0f}s | last={batch_jobs[-1].base_rel}",
-                flush=True,
-            )
-        except Exception as e:
-            errors.append(f"{label} batch failed ({batch_jobs[0].base_rel}..): {e}")
+    ordered = sorted(jobs, key=lambda j: -j.pixels)
+    log_every = 10 if len(ordered) > 30 else 5
 
-    for fut in pending_saves:
+    for idx, job in enumerate(ordered, 1):
         try:
-            fut.result()
-        except Exception as e:
-            errors.append(f"{label} save failed: {e}")
+            with Image.open(job.src_png) as im:
+                rgba = np.array(im.convert("RGBA"), dtype=np.uint8, copy=True)
+            wrap_x = (job.category == "tiled")
+            pre_bled = False
+            if job.category == "font" and job.src_fnt is not None and int(rgba[:, :, 3].min()) < 255:
+                glyphs = extract_fnt_glyph_rects(job.src_fnt)
+                if glyphs:
+                    rgba = bleed_clamped_rects(bleeder, rgba, glyphs, passes=4)
+                    pre_bled = True
+            up = engine.upscale_rgba_2x(rgba, bleeder, wrap_x=wrap_x, pre_bled=pre_bled)
+            pending_saves.append((job.base_rel, save_pool.submit(save_png, up, job.dst_png, compress_level)))
+            drain_saves(8)
 
+            if idx % log_every == 0 or idx == len(ordered):
+                elapsed = time.perf_counter() - t0
+                rate = idx / max(elapsed, 1e-6)
+                eta = (len(ordered) - idx) / max(rate, 1e-6)
+                print(
+                    f"  [{label}] {idx}/{len(ordered)} ({idx/len(ordered)*100:5.1f}%) "
+                    f"| elapsed {elapsed:.0f}s | ETA {eta:.0f}s | last={job.base_rel}",
+                    flush=True,
+                )
+        except Exception as e:
+            errors.append(f"{label} failed ({job.base_rel}): {e}")
+
+    drain_saves(0)
     print(f"  [{label}] Finished {done}/{len(ordered)} in {time.perf_counter()-t0:.1f}s.", flush=True)
     return done, errors
 
 
 def process_fast_jobs(
     jobs: list[TextureJob],
-    tm2: Tm2FinishLib,
+    bleeder: FastBleedLib,
     save_pool: ThreadPoolExecutor,
     compress_level: int,
 ) -> tuple[int, list[str]]:
@@ -1322,9 +1144,9 @@ def process_fast_jobs(
                 if job.src_plist:
                     frames = parse_plist_frames(job.src_plist)
                     rects = [(f.x, f.y, f.atlas_w, f.atlas_h) for f in frames]
-                    bled = bleed_clamped_rects(tm2, rgba, rects, passes=4)
+                    bled = bleed_clamped_rects(bleeder, rgba, rects, passes=4)
                 else:
-                    bled = tm2.bleed_rgba(rgba, max_passes=6)
+                    bled = bleeder.bleed_rgba(rgba, max_passes=6)
                 rgb_2x = np.asarray(
                     Image.fromarray(bled[:, :, :3], mode="RGB").resize((w * 2, h * 2), Image.Resampling.LANCZOS),
                     dtype=np.uint8,
@@ -1353,11 +1175,6 @@ def process_fast_jobs(
 def patch_existing_gutters(
     jobs: list[TextureJob], save_pool: ThreadPoolExecutor, compress_level: int, backup_dir: pathlib.Path | None
 ) -> tuple[int, int, list[str]]:
-    """
-    Adds the gutter extrusion to already generated sheets. Pixels inside frame rects are left as they
-    are, and sheets that already have it are not rewritten. Returns (patched, unchanged, errors).
-    """
-
     def _patch_one(job: TextureJob) -> bool:
         with Image.open(job.src_png) as im:
             src = np.array(im.convert("RGBA"), dtype=np.uint8, copy=True)
@@ -1393,14 +1210,29 @@ def patch_existing_gutters(
 
 def main() -> int:
     parser = argparse.ArgumentParser(
-        description="Upscale Geometry Dash textures to 8x (-xuhd) using the TM2 (0.5.1) split pipeline."
+        description="Upscale Geometry Dash textures to 8x (-xuhd) using StarSample V2.0 (HAT HQ / ESRGAN)."
     )
     parser.add_argument("--src", type=pathlib.Path, default=DEFAULT_GD_RESOURCES)
     parser.add_argument("--dst", type=pathlib.Path, default=DEFAULT_OUTPUT_PACK)
-    parser.add_argument("--workers", type=int, default=min(16, os.cpu_count() or 8))
+    parser.add_argument(
+        "--mode",
+        choices=("balanced", "hq", "fast"),
+        default="balanced",
+        help=(
+            "balanced (default): 2x-StarSample-V2-HQ (HAT bf16) for all icons + 2x-StarSample-V2 (ESRGAN fp16) "
+            "for UI/sheets/fonts/BGs (~15 min). "
+            "hq: 2x-StarSample-V2-HQ (HAT bf16) for everything (~90 min). "
+            "fast: 2x-StarSample-V2 (ESRGAN fp16) for everything (~10 min)."
+        ),
+    )
+    parser.add_argument(
+        "--categories",
+        type=str,
+        default="",
+        help="Optional comma-separated subset of categories to run (pixel,glow,icon_sheet,ui_sheet,ui_standalone,font,tiled).",
+    )
+    parser.add_argument("--workers", type=int, default=min(12, os.cpu_count() or 8))
     parser.add_argument("--compress-level", type=int, default=4)
-    parser.add_argument("--waifu2x-tile", type=int, default=200)
-    parser.add_argument("--realesrgan-tile", type=int, default=128)
     parser.add_argument("--skip-existing", action="store_true", default=False)
     parser.add_argument("--no-skip-existing", dest="skip_existing", action="store_false")
     parser.add_argument(
@@ -1417,20 +1249,19 @@ def main() -> int:
     if args.patch_gutters:
         jobs, _ = discover_assets(args.src, args.dst)
         sheets = [j for j in jobs if j.category in ("icon_sheet", "ui_sheet") and j.src_plist and j.dst_png.exists()]
-        # The largest sheets need ~1 GB each while they are patched, so keep this pool small.
         with ThreadPoolExecutor(max_workers=min(6, args.workers)) as save_pool:
             patched, unchanged, errors = patch_existing_gutters(
                 sheets, save_pool, args.compress_level, args.backup_dir
             )
         print(
-            f"[ExtraHigh TM2 0.5.1] Gutters: {patched} sheets patched, {unchanged} unchanged, "
+            f"[ExtraHigh StarSample V2] Gutters: {patched} sheets patched, {unchanged} unchanged, "
             f"{len(errors)} errors in {time.perf_counter() - t_start:.1f}s"
         )
         for e in errors[:25]:
             print("  ERROR:", e)
         return 1 if errors else 0
 
-    tm2 = Tm2FinishLib()
+    bleeder = FastBleedLib()
     jobs, fnt_jobs = discover_assets(args.src, args.dst)
 
     counts: dict[str, int] = {}
@@ -1438,10 +1269,10 @@ def main() -> int:
         counts[j.category] = counts.get(j.category, 0) + 1
     total_mp = sum(j.pixels for j in jobs) / 1e6
     print(
-        f"[ExtraHigh TM2 0.5.1] Discovered {len(jobs)} textures ({total_mp:.1f} input MP), "
+        f"[ExtraHigh StarSample V2 ({args.mode})] Discovered {len(jobs)} textures ({total_mp:.1f} input MP), "
         f"{sum(1 for j in jobs if j.src_plist)} plists, {len(fnt_jobs)} fonts."
     )
-    print(f"[ExtraHigh TM2 0.5.1] Categories: {counts}")
+    print(f"[ExtraHigh StarSample V2 ({args.mode})] Categories: {counts}", flush=True)
 
     args.dst.mkdir(parents=True, exist_ok=True)
 
@@ -1460,90 +1291,92 @@ def main() -> int:
                     plist_done += 1
             except Exception as e:
                 all_errors.append(f"Plist failed ({j.base_rel}): {e}")
-    print(f"[ExtraHigh TM2 0.5.1] Wrote {plist_done} -xuhd.plist and {fnt_done} -xuhd.fnt descriptors.", flush=True)
+    print(f"[ExtraHigh StarSample V2] Wrote {plist_done} -xuhd.plist and {fnt_done} -xuhd.fnt descriptors.", flush=True)
+
+    if args.categories.strip():
+        allowed = {c.strip() for c in args.categories.split(",") if c.strip()}
+        jobs = [j for j in jobs if j.category in allowed]
+        print(f"[ExtraHigh StarSample V2] Filtered to categories {sorted(allowed)}: {len(jobs)} textures.")
 
     if args.skip_existing:
         before = len(jobs)
         jobs = [j for j in jobs if not j.dst_png.exists()]
-        print(f"[ExtraHigh TM2 0.5.1] --skip-existing: {before - len(jobs)} skipped, {len(jobs)} remaining.")
+        print(f"[ExtraHigh StarSample V2] --skip-existing: {before - len(jobs)} skipped, {len(jobs)} remaining.")
 
     by_cat: dict[str, list[TextureJob]] = {}
     for j in jobs:
         by_cat.setdefault(j.category, []).append(j)
 
-    work_root = pathlib.Path(tempfile.mkdtemp(prefix="gdxh_tm2_"))
+    icon_variant = "v2" if args.mode == "fast" else "hq"
+    bulk_variant = "hq" if args.mode == "hq" else "v2"
+
+    engine = StarSampleEngine()
     total_done = 0
     try:
-        with (
-            ThreadPoolExecutor(max_workers=args.workers) as cpu_pool,
-            ThreadPoolExecutor(max_workers=min(12, args.workers)) as save_pool,
-        ):
-            runner = Tm2SidecarRunner(
-                tm2=tm2,
-                work_root=work_root,
-                cpu_pool=cpu_pool,
-                waifu2x_tile=args.waifu2x_tile,
-                realesrgan_tile=args.realesrgan_tile,
-            )
-            print(f"[ExtraHigh TM2 0.5.1] Vulkan ICD: {runner.nvidia_icd or 'system default'}", flush=True)
-
+        with ThreadPoolExecutor(max_workers=min(10, args.workers)) as save_pool:
             # A. Pixel art + Soft glow/fire (fast CPU)
             fast_jobs = by_cat.get("pixel", []) + by_cat.get("glow", [])
             if fast_jobs:
-                n, errs = process_fast_jobs(fast_jobs, tm2, save_pool, args.compress_level)
-                total_done += n; all_errors.extend(errs)
+                n, errs = process_fast_jobs(fast_jobs, bleeder, save_pool, args.compress_level)
+                total_done += n
+                all_errors.extend(errs)
 
-            # B. Icons (Real-ESRGAN AnimeVideo v3 4x->2x + TM2 icon contour AA)
+            # B. Icons (2x-StarSample-V2-HQ HAT bf16 by default)
             if by_cat.get("icon_sheet"):
-                n, errs = process_icon_sheets_batched(
-                    by_cat["icon_sheet"], tm2, runner, cpu_pool, save_pool, args.compress_level
+                n, errs = process_sprite_sheets(
+                    "Icons", by_cat["icon_sheet"], icon_variant, True,
+                    engine, bleeder, save_pool, args.compress_level,
                 )
-                total_done += n; all_errors.extend(errs)
+                total_done += n
+                all_errors.extend(errs)
 
-            # C. Menus / UI / GameSheets (sprite-by-sprite Waifu2x CUNet + bimodal sharpen)
+            # C. Menus / UI / GameSheets (sprite-by-sprite + 2 px gutter extrusion)
             if by_cat.get("ui_sheet"):
-                n, errs = process_ui_sheets(
-                    by_cat["ui_sheet"], tm2, runner, cpu_pool, save_pool, args.compress_level
+                n, errs = process_sprite_sheets(
+                    "UI Sheet", by_cat["ui_sheet"], bulk_variant, False,
+                    engine, bleeder, save_pool, args.compress_level,
                 )
-                total_done += n; all_errors.extend(errs)
+                total_done += n
+                all_errors.extend(errs)
 
-            # D. Standalone UI PNGs (Waifu2x CUNet + bimodal sharpen)
+            # D. Standalone UI PNGs
             if by_cat.get("ui_standalone"):
-                n, errs = process_whole_waifu2x_jobs(
-                    "UI Standalone", by_cat["ui_standalone"], tm2, runner, cpu_pool, save_pool, args.compress_level
+                n, errs = process_whole_textures(
+                    "UI Standalone", by_cat["ui_standalone"], bulk_variant,
+                    engine, bleeder, save_pool, args.compress_level,
                 )
-                total_done += n; all_errors.extend(errs)
+                total_done += n
+                all_errors.extend(errs)
 
-            # E. Bitmap Fonts (glyph-bleed + Waifu2x CUNet + bimodal sharpen)
+            # E. Bitmap Fonts (glyph-clamped RGB bleed)
             if by_cat.get("font"):
-                n, errs = process_whole_waifu2x_jobs(
-                    "Fonts", by_cat["font"], tm2, runner, cpu_pool, save_pool, args.compress_level,
-                    max_batch_mp=12.0, max_batch_count=16,
+                n, errs = process_whole_textures(
+                    "Fonts", by_cat["font"], bulk_variant,
+                    engine, bleeder, save_pool, args.compress_level,
                 )
-                total_done += n; all_errors.extend(errs)
+                total_done += n
+                all_errors.extend(errs)
 
-            # F. Seamless Tiled Backgrounds / Grounds (wrap-X + Waifu2x CUNet + bimodal sharpen)
+            # F. Seamless Tiled Backgrounds / Grounds (wrap-X)
             if by_cat.get("tiled"):
-                n, errs = process_whole_waifu2x_jobs(
-                    "Tiled BGs", by_cat["tiled"], tm2, runner, cpu_pool, save_pool, args.compress_level,
-                    max_batch_mp=12.0, max_batch_count=8,
+                n, errs = process_whole_textures(
+                    "Tiled BGs", by_cat["tiled"], bulk_variant,
+                    engine, bleeder, save_pool, args.compress_level,
                 )
-                total_done += n; all_errors.extend(errs)
-
-            print(
-                f"[ExtraHigh TM2 0.5.1] Sidecar stats: alpha_retries={runner.alpha_retries}, "
-                f"bisect_retries={runner.bisect_retries}",
-                flush=True,
-            )
+                total_done += n
+                all_errors.extend(errs)
     finally:
-        shutil.rmtree(work_root, ignore_errors=True)
+        engine.unload()
 
-    write_pack_metadata(args.dst)
+    write_pack_metadata(args.dst, args.mode)
 
     elapsed = time.perf_counter() - t_start
     print(
-        f"[ExtraHigh TM2 0.5.1] COMPLETE in {elapsed:.1f}s: "
-        f"textures={total_done}, plists={plist_done}, fonts={fnt_done}, errors={len(all_errors)}"
+        f"[ExtraHigh StarSample V2 ({args.mode})] COMPLETE in {elapsed:.1f}s: "
+        f"textures={total_done}, plists={plist_done}, fonts={fnt_done}, "
+        f"gpu_passes={engine.gpu_passes}, const_skipped={engine.skipped_const_passes}, "
+        f"errors={len(all_errors)}",
+        flush=True,
     )
     if all_errors:
         for e in all_errors[:25]:

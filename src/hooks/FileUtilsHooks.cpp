@@ -1,4 +1,5 @@
 #include "ExtraHighManager.hpp"
+#include "image/TexturePredecoder.hpp"
 
 #include <Geode/Geode.hpp>
 #include <Geode/modify/CCFileUtils.hpp>
@@ -335,6 +336,21 @@ namespace {
         }
         return {};
     }
+}
+
+namespace {
+    // Everything GD loads between starting up and showing the main menu, in that order (2.2091).
+    // Icons and death effects are missing on purpose: they are loaded in parallel already.
+    constexpr std::array kStartupTextures = {
+        "GJ_LaunchSheet.png", "game_bg_01_001.png", "goldFont.png", "slidergroove.png", "sliderBar.png",
+        "GJ_GameSheet.png", "GJ_GameSheet02.png", "GJ_GameSheet03.png", "GJ_GameSheetEditor.png",
+        "GJ_GameSheet04.png", "GJ_GameSheetGlow.png", "FireSheet_01.png", "GJ_ShopSheet.png",
+        "smallDot.png", "square02_001.png", "GJ_ParticleSheet.png", "PixelSheet_01.png",
+        "CCControlColourPickerSpriteSheet.png", "GJ_gradientBG.png", "edit_barBG_001.png",
+        "GJ_button_01.png", "slidergroove2.png", "sliderBar2.png", "GJ_square01.png", "GJ_square02.png",
+        "GJ_square03.png", "GJ_square04.png", "GJ_square05.png", "gravityLine_001.png", "chatFont.png",
+        "bigFont.png", "groundSquare_01_001.png", "fireBoost_001.png", "square.png", "streak_01_001.png"
+    };
 }
 
 class $modify(ExtraHighFileUtils, CCFileUtils) {
@@ -725,6 +741,30 @@ namespace extra_high_internal {
             fu, outResolvedFnt, ordered, outWasLimitUnknown
         );
         return !outValidatedAtlas.empty();
+    }
+
+    void startPredecodingStartupTextures() {
+        auto& mgr = ExtraHighManager::get();
+        auto* fu = CCFileUtils::sharedFileUtils();
+        if (!fu || !mgr.isExtraHighEnabled()) {
+            TexturePredecoder::get().stop();
+            return;
+        }
+
+        // Only a guess at what fullPathForFilename and the stacked spritesheet pass will settle on:
+        // neither can run before the content scale factor and the GPU limits are known.
+        auto const searchPaths = mgr.buildOrderedSearchPaths(fu);
+        std::vector<std::string> paths;
+        for (char const* name : kStartupTextures) {
+            std::string const xuhdName = ExtraHighManager::makeXuhdFilename(name);
+            for (auto const& sp : searchPaths) {
+                if (std::string found = findFileInSearchPath(fu, xuhdName, sp.path); !found.empty()) {
+                    paths.push_back(std::move(found));
+                    break;
+                }
+            }
+        }
+        TexturePredecoder::get().start(std::move(paths));
     }
 
     bool hasAnyUsableXuhdPlist(

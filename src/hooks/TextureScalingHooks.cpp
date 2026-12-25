@@ -1,4 +1,6 @@
 #include "ExtraHighManager.hpp"
+#include "image/TexturePredecoder.hpp"
+#include "image/XuhdMipmaps.hpp"
 
 #include <Geode/Geode.hpp>
 #include <Geode/modify/CCBMFontConfiguration.hpp>
@@ -10,7 +12,10 @@
 #include <Geode/modify/CCTexture2D.hpp>
 #include <Geode/modify/CCTextureCache.hpp>
 #include <Geode/modify/FontObject.hpp>
+#include <Geode/modify/GameManager.hpp>
 
+#include <algorithm>
+#include <charconv>
 #include <cmath>
 #include <string>
 #include <unordered_set>
@@ -25,6 +30,11 @@ namespace {
     thread_local int s_inImageFileInitDepth = 0;
     thread_local int s_exactFileImageDepth = 0;
     thread_local int s_inBMFontCreateDepth = 0;
+    thread_local bool s_loadingXuhdTexture = false; // Inside CCTexture2D::initWithImage
+    thread_local int s_unloadingIconDepth = 0;      // Inside GameManager::unloadIcon
+
+    // Death effects whose sprite frames were removed together with their texture (main thread only).
+    std::unordered_set<int> s_releasedDeathEffects;
 
     struct ScopedXuhdPlistFlag {
         explicit ScopedXuhdPlistFlag(bool isXuhd) {
@@ -81,6 +91,63 @@ namespace {
                 cm->m_pDictCache->removeObjectForKey(pszPlist);
             }
         }
+    }
+
+    // GD, Texture Loader and other mods write the same path with different slashes, and the texture cache
+    // would load the file once for each spelling. Returns the key the texture is already cached under, or
+    // an empty string. Other threads only get exact matches, since they cannot safely walk the cache.
+    std::string findCachedTextureKey(CCTextureCache* cache, std::string const& path) {
+        if (!cache || !cache->m_pTextures || path.empty()) return {};
+        if (cache->m_pTextures->objectForKey(path)) return path;
+        if (path.find_first_of("/\\") == std::string::npos || !ExtraHighManager::get().isMainThread()) return {};
+
+        auto isSlash = [](char c) { return c == '/' || c == '\\'; };
+        for (auto [key, texture] : CCDictionaryExt<char const*, CCObject*, false>(cache->m_pTextures)) {
+            (void)texture;
+            std::string_view const other(key);
+            // Backwards, because most paths only differ at the end.
+            if (other.size() == path.size() &&
+                std::equal(other.rbegin(), other.rend(), path.rbegin(), [&](char a, char b) {
+                    return a == b || (isSlash(a) && isSlash(b));
+                })) {
+                return std::string(other);
+            }
+        }
+        return {};
+    }
+
+    CCTexture2D* findCachedTexture(CCTextureCache* cache, std::string const& path) {
+        std::string const key = findCachedTextureKey(cache, path);
+        return key.empty() ? nullptr : static_cast<CCTexture2D*>(cache->m_pTextures->objectForKey(key));
+    }
+
+    // The NN in "<prefix>NN<rest>", or 0 if the name looks different.
+    int parseDeathEffectNumber(std::string_view name, std::string_view prefix, std::string_view rest) {
+        if (!name.starts_with(prefix)) return 0;
+        name.remove_prefix(prefix.size());
+        int number = 0;
+        auto const [end, error] = std::from_chars(name.data(), name.data() + name.size(), number);
+        if (error != std::errc() || !name.substr(end - name.data()).starts_with(rest)) return 0;
+        return number;
+    }
+
+    // Only removes GD's own frames, because More Icons can cache its frames for the same texture.
+    void releaseDeathEffectFrames(int number) {
+        auto* frames = CCSpriteFrameCache::sharedSpriteFrameCache();
+        if (!frames || !frames->m_pSpriteFrames) return;
+
+        std::vector<std::string> names;
+        for (auto [name, frame] : CCDictionaryExt<char const*, CCObject*, false>(frames->m_pSpriteFrames)) {
+            (void)frame;
+            if (parseDeathEffectNumber(name, "playerExplosion_", "_") == number) names.emplace_back(name);
+        }
+        for (auto const& name : names) frames->m_pSpriteFrames->removeObjectForKey(name);
+
+        if (frames->m_pLoadedFileNames) {
+            // Otherwise Cocos would not load the frames again.
+            frames->m_pLoadedFileNames->erase(fmt::format("PlayerExplosion_{:02}.plist", number));
+        }
+        s_releasedDeathEffects.insert(number);
     }
 
     void scaleSpriteFrameByInverse(CCSpriteFrame* frame, float mult) {
@@ -502,6 +569,25 @@ class $modify(ExtraHighImage, CCImage) {
         return CCImage::initWithImageData(pData, nDataLen, eFmt, nWidth, nHeight, nBitsPerComponent, whoknows);
     }
 
+    // Loads a -xuhd PNG with the fast decoder, which gives the same pixels as the regular loader.
+    // Returns false (leaving the image untouched) if the regular loader has to handle the file.
+    bool initWithFastDecoder(std::string const& path) {
+        if (!ExtraHighManager::isXuhdPath(path) || detectCocosImageFormat(path) != CCImage::kFmtPng) {
+            return false;
+        }
+        auto decoded = TexturePredecoder::get().take(path);
+        if (!decoded) return false;
+
+        delete[] m_pData;
+        m_pData = decoded.pixels.release();
+        m_nWidth = static_cast<unsigned short>(decoded.width);
+        m_nHeight = static_cast<unsigned short>(decoded.height);
+        m_nBitsPerComponent = 8;
+        m_bHasAlpha = true;
+        m_bPreMulti = true;
+        return true;
+    }
+
     bool initWithImageFile(char const* strPath, CCImage::EImageFormat imageType) {
         auto& mgr = ExtraHighManager::get();
         mgr.removeImage(this);
@@ -520,8 +606,10 @@ class $modify(ExtraHighImage, CCImage) {
         }
 
         ScopedIntIncrement depthGuard(s_inImageFileInitDepth);
-        bool ok = CCImage::initWithImageFile(strPath, imageType);
-        if (ok && mgr.isExtraHighActiveForScaling() && ExtraHighManager::isXuhdPath(resolvedPath)) {
+        bool const isXuhd = mgr.isExtraHighActiveForScaling() && ExtraHighManager::isXuhdPath(resolvedPath);
+        bool ok = (isXuhd && this->initWithFastDecoder(resolvedPath)) ||
+                  CCImage::initWithImageFile(strPath, imageType);
+        if (ok && isXuhd) {
             mgr.setImageScaleMultiplier(this, ExtraHighManager::kExtraHighMultiplier);
         } else {
             mgr.removeImage(this);
@@ -541,7 +629,8 @@ class $modify(ExtraHighImage, CCImage) {
         }
 
         ScopedIntIncrement depthGuard(s_inImageFileInitDepth);
-        bool ok = CCImage::initWithImageFileThreadSafe(fullpath, imageType);
+        bool ok = (queuedMult.value_or(1.0f) != 1.0f && this->initWithFastDecoder(fullpath)) ||
+                  CCImage::initWithImageFileThreadSafe(fullpath, imageType);
         if (ok && fullpath && fullpath[0] != '\0') {
             float mult = queuedMult.has_value()
                 ? *queuedMult
@@ -582,158 +671,28 @@ class $modify(ExtraHighTexture2D, CCTexture2D) {
         if (s_inTexInitWithImageDepth == 0) {
             ExtraHighManager::get().removeTexture(this);
         }
+        if (s_loadingXuhdTexture && data && pixelFormat == kCCTexture2DPixelFormat_RGBA8888 &&
+            ExtraHighManager::get().isMainThread() && xuhd_mipmaps::isWanted(pixelsWide, pixelsHigh)) {
+            if (!CCTexture2D::initWithData(nullptr, pixelFormat, pixelsWide, pixelsHigh, contentSize)) {
+                return false;
+            }
+            xuhd_mipmaps::upload(this, data);
+            return true;
+        }
         return CCTexture2D::initWithData(data, pixelFormat, pixelsWide, pixelsHigh, contentSize);
-    }
-
-    void applyXuhdMipmaps(CCTexture2D* tex) {
-        auto& mgr = ExtraHighManager::get();
-        if (!tex || !mgr.isMainThread() || !mgr.areMipmapsEnabled()) return;
-        if (mgr.getTextureScaleMultiplier(tex) <= 1.0f) return;
-
-        GLuint texName = tex->getName();
-        if (texName == 0) return;
-
-        unsigned int w = tex->getPixelsWide();
-        unsigned int h = tex->getPixelsHigh();
-        unsigned int minDim = (w < h) ? w : h;
-        if (minDim < 8) return;
-
-        using GlGenerateMipmapFn = void (APIENTRY*)(GLenum);
-        using GlTexStorage2DFn = void (APIENTRY*)(GLenum, GLsizei, GLenum, GLsizei, GLsizei);
-        using GlCopyImageSubDataFn = void (APIENTRY*)(
-            GLuint, GLenum, GLint, GLint, GLint, GLint,
-            GLuint, GLenum, GLint, GLint, GLint, GLint,
-            GLsizei, GLsizei, GLsizei
-        );
-        static GlGenerateMipmapFn s_genMipmap = nullptr;
-        static GlTexStorage2DFn s_texStorage2D = nullptr;
-        static GlCopyImageSubDataFn s_copyImageSubData = nullptr;
-        static bool s_resolvedGlProcs = false;
-        static float s_maxAniso = 0.0f;
-        static bool s_resolvedAniso = false;
-
-        if (!s_resolvedGlProcs) {
-            s_resolvedGlProcs = true;
-            auto proc = wglGetProcAddress("glGenerateMipmap");
-            if (!proc) proc = wglGetProcAddress("glGenerateMipmapEXT");
-            s_genMipmap = reinterpret_cast<GlGenerateMipmapFn>(proc);
-            s_texStorage2D = reinterpret_cast<GlTexStorage2DFn>(wglGetProcAddress("glTexStorage2D"));
-            s_copyImageSubData = reinterpret_cast<GlCopyImageSubDataFn>(wglGetProcAddress("glCopyImageSubData"));
-        }
-        if (!s_genMipmap) return;
-
-        if (!s_resolvedAniso) {
-            s_resolvedAniso = true;
-            GLfloat aniso = 0.0f;
-            glGetFloatv(0x84FF /* GL_MAX_TEXTURE_MAX_ANISOTROPY_EXT */, &aniso);
-            if (glGetError() == GL_NO_ERROR && aniso > 1.0f) {
-                s_maxAniso = (aniso > 16.0f) ? 16.0f : aniso;
-            }
-        }
-
-        // Only build mip level 1, which has the same resolution as the -uhd texture.
-        // Sheets that repeat frame edges into the gutter do so for 2 px at 8x. That is one full
-        // texel at level 1, so a bilinear sample inside such a frame never reaches past the repeated
-        // edge. At level 2 it is only half a texel and edges would bleed.
-        // Whether a texture is an atlas is not known here, so standalone textures get the same cap.
-        constexpr GLint maxLevel = 1;
-
-        // Clear any pre-existing GL error so our error checks reflect only our own calls.
-        // Bounded, because glGetError keeps returning an error when there is no usable context.
-        for (int i = 0; i < 32 && glGetError() != GL_NO_ERROR; ++i) {}
-
-        GLint prevTex = 0;
-        glGetIntegerv(GL_TEXTURE_BINDING_2D, &prevTex);
-        glBindTexture(GL_TEXTURE_2D, texName);
-
-        // Detect immutable 1-level storage (e.g. AsyncLoad glTexStorage2D(GL_TEXTURE_2D, 1, GL_RGBA8, w, h)).
-        GLint immutableFormat = 0;
-        GLint immutableLevels = 0;
-        glGetTexParameteriv(GL_TEXTURE_2D, 0x912F /* GL_TEXTURE_IMMUTABLE_FORMAT */, &immutableFormat);
-        if (glGetError() == GL_NO_ERROR && immutableFormat == GL_TRUE) {
-            glGetTexParameteriv(GL_TEXTURE_2D, 0x82DF /* GL_TEXTURE_IMMUTABLE_LEVELS */, &immutableLevels);
-            (void)glGetError();
-            if (immutableLevels <= 1) {
-                // Promote 1-level immutable RGBA8 texture via GPU-side copy into (maxLevel + 1)-level storage.
-                if (!s_texStorage2D || !s_copyImageSubData ||
-                    tex->getPixelFormat() != kCCTexture2DPixelFormat_RGBA8888) {
-                    glBindTexture(GL_TEXTURE_2D, static_cast<GLuint>(prevTex));
-                    return;
-                }
-
-                GLint wrapS = GL_CLAMP_TO_EDGE;
-                GLint wrapT = GL_CLAMP_TO_EDGE;
-                glGetTexParameteriv(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, &wrapS);
-                glGetTexParameteriv(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, &wrapT);
-
-                GLuint newTex = 0;
-                glGenTextures(1, &newTex);
-                if (newTex == 0) {
-                    glBindTexture(GL_TEXTURE_2D, static_cast<GLuint>(prevTex));
-                    return;
-                }
-
-                glBindTexture(GL_TEXTURE_2D, newTex);
-                s_texStorage2D(GL_TEXTURE_2D, maxLevel + 1, 0x8058 /* GL_RGBA8 */, static_cast<GLsizei>(w), static_cast<GLsizei>(h));
-                s_copyImageSubData(
-                    texName, GL_TEXTURE_2D, 0, 0, 0, 0,
-                    newTex, GL_TEXTURE_2D, 0, 0, 0, 0,
-                    static_cast<GLsizei>(w), static_cast<GLsizei>(h), 1
-                );
-                glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, wrapS);
-                glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, wrapT);
-                glTexParameteri(GL_TEXTURE_2D, 0x813C /* GL_TEXTURE_BASE_LEVEL */, 0);
-                glTexParameteri(GL_TEXTURE_2D, 0x813D /* GL_TEXTURE_MAX_LEVEL */, maxLevel);
-                s_genMipmap(GL_TEXTURE_2D);
-
-                if (glGetError() == GL_NO_ERROR) {
-                    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR_MIPMAP_LINEAR);
-                    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
-                    glTexParameterf(GL_TEXTURE_2D, 0x8501 /* GL_TEXTURE_LOD_BIAS */, -0.25f);
-                    if (s_maxAniso > 1.0f) {
-                        glTexParameterf(GL_TEXTURE_2D, 0x84FE /* GL_TEXTURE_MAX_ANISOTROPY_EXT */, s_maxAniso);
-                    }
-                    (void)glGetError();
-                    tex->m_uName = newTex;
-                    tex->m_bHasMipmaps = true;
-                    glBindTexture(GL_TEXTURE_2D, static_cast<GLuint>(prevTex));
-                    // Also drops the name from Cocos's bind cache, so a reused name is bound again.
-                    cocos2d::ccGLDeleteTexture(texName);
-                } else {
-                    glBindTexture(GL_TEXTURE_2D, static_cast<GLuint>(prevTex));
-                    cocos2d::ccGLDeleteTexture(newTex);
-                }
-                return;
-            }
-        }
-
-        glTexParameteri(GL_TEXTURE_2D, 0x813C /* GL_TEXTURE_BASE_LEVEL */, 0);
-        glTexParameteri(GL_TEXTURE_2D, 0x813D /* GL_TEXTURE_MAX_LEVEL */, maxLevel);
-        s_genMipmap(GL_TEXTURE_2D);
-
-        if (glGetError() == GL_NO_ERROR) {
-            glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR_MIPMAP_LINEAR);
-            glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
-            glTexParameterf(GL_TEXTURE_2D, 0x8501 /* GL_TEXTURE_LOD_BIAS */, -0.25f);
-            if (s_maxAniso > 1.0f) {
-                glTexParameterf(GL_TEXTURE_2D, 0x84FE /* GL_TEXTURE_MAX_ANISOTROPY_EXT */, s_maxAniso);
-            }
-            (void)glGetError();
-            tex->m_bHasMipmaps = true;
-        }
-
-        glBindTexture(GL_TEXTURE_2D, static_cast<GLuint>(prevTex));
     }
 
     bool initWithImage(CCImage* uiImage) {
         auto& mgr = ExtraHighManager::get();
+        float const mult = mgr.getImageScaleMultiplier(uiImage);
         ScopedIntIncrement depthGuard(s_inTexInitWithImageDepth);
+        bool const wasLoadingXuhdTexture = std::exchange(s_loadingXuhdTexture, mult > 1.0f);
         bool ok = CCTexture2D::initWithImage(uiImage);
+        s_loadingXuhdTexture = wasLoadingXuhdTexture;
         if (ok && uiImage) {
-            float mult = mgr.getImageScaleMultiplier(uiImage);
             mgr.setTextureScaleMultiplier(this, mult);
             if (mult != 1.0f) {
-                applyXuhdMipmaps(this);
+                if (mult > 1.0f && !m_bHasMipmaps) xuhd_mipmaps::addTo(this);
                 if (mgr.isLoggingEnabled()) {
                     log::info(
                         "[ExtraHigh] Tagged CCTexture2D {} ({}x{} px) with {}x multiplier (mipmaps={})",
@@ -803,17 +762,13 @@ class $modify(ExtraHighTexture2D, CCTexture2D) {
 class $modify(ExtraHighTextureCache, CCTextureCache) {
     CCTexture2D* addImage(char const* fileimage, bool skipSuffix) {
         auto& mgr = ExtraHighManager::get();
-        if (!fileimage || fileimage[0] == '\0' || !mgr.isExtraHighActiveForScaling()) {
-            if (skipSuffix) {
-                ScopedIntIncrement exactGuard(s_exactFileImageDepth);
-                return CCTextureCache::addImage(fileimage, true);
-            }
-            return CCTextureCache::addImage(fileimage, false);
+        if (!fileimage || fileimage[0] == '\0') {
+            return CCTextureCache::addImage(fileimage, skipSuffix);
         }
 
         auto* fu = CCFileUtils::sharedFileUtils();
         std::string fullpath = fu ? fu->fullPathForFilename(fileimage, skipSuffix) : std::string(fileimage);
-        bool isXuhd = ExtraHighManager::isXuhdPath(fullpath);
+        bool const isXuhd = mgr.isExtraHighActiveForScaling() && ExtraHighManager::isXuhdPath(fullpath);
 
         if (isXuhd && !mgr.isTextureUsableForXuhd(fullpath)) {
             if (fu && !skipSuffix) fu->removeFullPath(fileimage);
@@ -826,9 +781,15 @@ class $modify(ExtraHighTextureCache, CCTextureCache) {
             return CCTextureCache::addImage(fallback.c_str(), false);
         }
 
+        // Cocos only recognizes the exact path, so reuse textures cached with other slashes here.
+        std::string const cachedKey = findCachedTextureKey(this, fullpath);
+        if (!cachedKey.empty() && cachedKey != fullpath) {
+            return static_cast<CCTexture2D*>(m_pTextures->objectForKey(cachedKey));
+        }
+
         // Preserve any explicit custom multiplier set via extra_high::setTextureScaleMultiplier
         // on already-cached texture hits!
-        bool alreadyCached = (this->textureForKey(fullpath.c_str()) != nullptr);
+        bool const alreadyCached = !cachedKey.empty();
         CCTexture2D* tex = nullptr;
         if (skipSuffix) {
             ScopedIntIncrement exactGuard(s_exactFileImageDepth);
@@ -839,6 +800,13 @@ class $modify(ExtraHighTextureCache, CCTextureCache) {
 
         // Decode/upload failure fallback (e.g. corrupt/truncated PNG with valid 24-byte IHDR):
         // mark the candidate unreadable, evict cached path, and retry compatible fallback!
+        // If only the upload failed, Cocos returns the empty texture without caching it, so nobody else
+        // would ever release it.
+        if (tex && isXuhd && !alreadyCached && tex->getName() == 0 &&
+            findCachedTextureKey(this, fullpath).empty()) {
+            tex->release();
+            tex = nullptr;
+        }
         if (!tex && isXuhd) {
             log::warn(
                 "[ExtraHigh] Failed to decode/upload -xuhd texture '{}'; falling back to High (-uhd)",
@@ -857,7 +825,7 @@ class $modify(ExtraHighTextureCache, CCTextureCache) {
 
         if (tex && isXuhd && !alreadyCached && mgr.getTextureScaleMultiplier(tex) == 1.0f) {
             mgr.setTextureScaleMultiplier(tex, ExtraHighManager::kExtraHighMultiplier);
-            static_cast<ExtraHighTexture2D*>(tex)->applyXuhdMipmaps(tex);
+            xuhd_mipmaps::addTo(tex);
         }
         return tex;
     }
@@ -889,7 +857,9 @@ class $modify(ExtraHighTextureCache, CCTextureCache) {
 
         // Record immutable queue-time density provenance ONLY when not already cached (so the
         // worker thread will actually run initWithImageFileThreadSafe and consume it).
-        if (!fullpath.empty() && this->textureForKey(fullpath.c_str()) == nullptr) {
+        if (std::string cachedKey = findCachedTextureKey(this, fullpath); !cachedKey.empty()) {
+            fullpath = std::move(cachedKey); // Cocos would load it again if the slashes differ.
+        } else if (!fullpath.empty()) {
             float mult = (mgr.isExtraHighActiveForScaling() && ExtraHighManager::isXuhdPath(fullpath))
                 ? ExtraHighManager::kExtraHighMultiplier
                 : 1.0f;
@@ -897,6 +867,69 @@ class $modify(ExtraHighTextureCache, CCTextureCache) {
         }
 
         CCTextureCache::addImageAsync(fullpath.c_str(), target, selector, unk, format);
+    }
+
+    CCTexture2D* textureForKey(char const* key) {
+        auto* tex = CCTextureCache::textureForKey(key);
+        if (tex || !key || key[0] == '\0') return tex;
+
+        auto* fu = CCFileUtils::sharedFileUtils();
+        return findCachedTexture(this, fu ? fu->fullPathForFilename(key, false) : std::string(key));
+    }
+
+    void removeTextureForKey(char const* textureKeyName) {
+        if (!textureKeyName || textureKeyName[0] == '\0' || !m_pTextures ||
+            !ExtraHighManager::get().isMainThread()) {
+            CCTextureCache::removeTextureForKey(textureKeyName);
+            return;
+        }
+
+        auto* fu = CCFileUtils::sharedFileUtils();
+        std::string const fullpath = fu
+            ? fu->fullPathForFilename(textureKeyName, false)
+            : std::string(textureKeyName);
+
+        if (auto* tex = findCachedTexture(this, fullpath)) {
+            // GD only takes unused icons and death effects out of this cache. Their sprite frames stay
+            // around, so the memory is not freed, and the next load would create the texture again.
+            bool const isStillUsed = tex->retainCount() > 1;
+            int const deathEffect = parseDeathEffectNumber(textureKeyName, "PlayerExplosion_", ".png");
+
+            // Icon frames cannot be removed, since GD also uses them for icons it has already unloaded
+            // (PlayerObject::toggleRobotMode and toggleSpiderMode). So keep the texture for the next load.
+            if (s_unloadingIconDepth > 0 && isStillUsed) return;
+
+            if (deathEffect > 0) {
+                // Globed preloads death effects and expects them to stay.
+                if (Loader::get()->isModLoaded("dankmeme.globed2")) {
+                    if (isStillUsed) return;
+                } else {
+                    releaseDeathEffectFrames(deathEffect);
+                }
+            }
+        }
+
+        CCTextureCache::removeTextureForKey(textureKeyName);
+        // Cocos only removed the exact path. If that is still there, another mod wants to keep it.
+        for (auto key = findCachedTextureKey(this, fullpath); !key.empty() && key != fullpath;
+             key = findCachedTextureKey(this, fullpath)) {
+            m_pTextures->removeObjectForKey(key);
+        }
+    }
+
+    // GD drops the cache when it reloads textures, but the first one never dies: to start the loading
+    // thread, CCTextureCache::prepareAsyncLoading loads a file that does not exist. Cocos never finishes
+    // that, so the scheduler keeps the cache for its callback, and with it every texture GD had loaded
+    // while starting (over 5 GB with Extra High). All later asynchronous loads end up in that first cache
+    // as well, where nobody would find or free them. So empty it and keep using it instead.
+    // When GD exits, the scheduler lets go of it first, and Cocos deletes it as usual.
+    static void purgeSharedTextureCache() {
+        auto* const cache = CCTextureCache::sharedTextureCache();
+        if (cache && cache->retainCount() > 1) {
+            cache->removeAllTextures();
+            return;
+        }
+        CCTextureCache::purgeSharedTextureCache();
     }
 
     bool reloadTexture(char const* fileName) {
@@ -1354,6 +1387,47 @@ class $modify(ExtraHighSpriteFrameCache1Arg, CCSpriteFrameCache) {
     }
 };
 
+// Loads a death effect again if its frames were released too early. GD only keeps track of one effect, but
+// mods can use several (Separate Dual Icons gives player 2 its own).
+class $modify(ExtraHighSpriteFrameLookup, CCSpriteFrameCache) {
+    static void onModify(auto& self) {
+        // Has to run inside Geode's hook, which replaces missing frames with a placeholder.
+        if (!self.setHookPriority("cocos2d::CCSpriteFrameCache::spriteFrameByName", Priority::VeryLate)) {
+            log::warn("[ExtraHigh] Failed to set hook priority for CCSpriteFrameCache::spriteFrameByName");
+        }
+    }
+
+    CCSpriteFrame* spriteFrameByName(char const* pszName) {
+        auto* frame = CCSpriteFrameCache::spriteFrameByName(pszName);
+        if (frame || !pszName || !ExtraHighManager::get().isMainThread() || s_releasedDeathEffects.empty()) {
+            return frame;
+        }
+
+        int const number = parseDeathEffectNumber(pszName, "playerExplosion_", "_");
+        if (s_releasedDeathEffects.erase(number) == 0) return nullptr;
+
+        std::string const name = fmt::format("PlayerExplosion_{:02}", number);
+        CCTextureCache::sharedTextureCache()->addImage((name + ".png").c_str(), false);
+        this->addSpriteFramesWithFile((name + ".plist").c_str());
+        return CCSpriteFrameCache::spriteFrameByName(pszName);
+    }
+};
+
+// Lets ExtraHighTextureCache::removeTextureForKey recognize icons. Runs after the hooks of icon mods, because
+// they have to be able to remove their own textures.
+class $modify(ExtraHighIconUnloadGameManager, GameManager) {
+    static void onModify(auto& self) {
+        if (!self.setHookPriority("GameManager::unloadIcon", Priority::VeryLate)) {
+            log::warn("[ExtraHigh] Failed to set hook priority for GameManager::unloadIcon");
+        }
+    }
+
+    void unloadIcon(int id, int type, int requestID) {
+        ScopedIntIncrement unloadingGuard(s_unloadingIconDepth);
+        GameManager::unloadIcon(id, type, requestID);
+    }
+};
+
 // 2-arg overload: CCSpriteFrameCache::addSpriteFramesWithFile(char const* plist, char const* textureFileName)
 class $modify(ExtraHighSpriteFrameCache2ArgFile, CCSpriteFrameCache) {
     void addSpriteFramesWithFile(char const* plist, char const* textureFileName) {
@@ -1577,7 +1651,7 @@ class $modify(ExtraHighDict, CCDictionary) {
         auto* tex = static_cast<CCTexture2D*>(pObject);
         if (mgr.getTextureScaleMultiplier(tex) == 1.0f) {
             mgr.setTextureScaleMultiplier(tex, ExtraHighManager::kExtraHighMultiplier);
-            extra_high_internal::applyXuhdMipmapsToTexture(tex);
+            xuhd_mipmaps::addTo(tex);
             if (mgr.isLoggingEnabled()) {
                 log::info(
                     "[ExtraHigh] Tagged cached CCTexture2D {} ({}x{} px, key '{}') with {}x multiplier (mipmaps={})",
@@ -1592,10 +1666,3 @@ class $modify(ExtraHighDict, CCDictionary) {
         }
     }
 };
-
-namespace extra_high_internal {
-    void applyXuhdMipmapsToTexture(CCTexture2D* tex) {
-        if (!tex) return;
-        static_cast<ExtraHighTexture2D*>(tex)->applyXuhdMipmaps(tex);
-    }
-}
