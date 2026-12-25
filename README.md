@@ -1,8 +1,90 @@
-# Extra High Quality (`snix.extra_high_quality`)
+<div align="center">
 
-A Geometry Dash Geode mod that adds an **Extra High** (`8x`, `-xuhd`) texture quality tier above **High** (`4x`, `-uhd`) with automatic fallback to High, full `geode.texture-loader` partial-sheet stacking support, GPU texture-size protection, crash-loop recovery, and an optional-dependency public mod API.
+# Extra High Quality
+
+**An 8x texture quality tier for Geometry Dash, one step above High.**
+
+[![Geometry Dash 2.2091](https://img.shields.io/badge/Geometry%20Dash-2.2091-1f6feb)](https://store.steampowered.com/app/322170/Geometry_Dash/)
+[![Geode 6.1.0](https://img.shields.io/badge/Geode-6.1.0-8957e5)](https://geode-sdk.org/)
+![Windows x64](https://img.shields.io/badge/Windows-x64-57606a)
+[![Release](https://img.shields.io/github/v/release/EspenJD/GDxHigh?label=release&color=2ea043)](https://github.com/EspenJD/GDxHigh/releases/latest)
+[![Downloads](https://img.shields.io/github/downloads/EspenJD/GDxHigh/total?label=downloads&color=2ea043)](https://github.com/EspenJD/GDxHigh/releases)
+
+[Install](#install) · [Comparisons](#comparisons) · [Pack Creation](#creating--xuhd-texture-packs) · [API](#public-mod-api) · [Building](#building)
+
+</div>
+
+Extra High Quality (`snix.extra_high_quality`) is a [Geode](https://geode-sdk.org/) mod that adds **Extra High** (8x, `-xuhd`) to GD's texture quality options, above **High** (4x, `-uhd`). It can download a complete 8x version of the vanilla textures for you, and anything without an 8x version falls back to High.
+
+## Comparisons
+
+In-game screenshots at native resolution, with High on the left and Extra High on the right.
+
+<p align="center">
+  <img src="docs/images/compare-spikes.png" alt="Spike outline at High (4x), left, and Extra High (8x), right">
+  <br>
+  <sub><b>Spikes:</b> the soft edge along the white outline becomes a clean diagonal.</sub>
+</p>
+
+<p align="center">
+  <img src="docs/images/compare-sawblade.png" alt="Sawblade at High (4x), left, and Extra High (8x), right">
+  <br>
+  <sub><b>Sawblade:</b> sharper teeth and a crisper inner ring. The blade spins, so the two shots differ in rotation.</sub>
+</p>
+
+<p align="center">
+  <img src="docs/images/compare-ship.png" alt="Ship at High (4x), left, and Extra High (8x), right">
+  <br>
+  <sub><b>Ship:</b> tighter outlines and cleaner corners. The cube was edited out because it used High textures in both shots.</sub>
+</p>
+
+## Install
+
+1. Download `snix.extra_high_quality.geode` from the [latest release](https://github.com/EspenJD/GDxHigh/releases/latest) and put it in `geode/mods/` inside your Geometry Dash folder.
+2. In the game, open **Options → Graphics → Texture Quality**, go past **High** to **Extra High**, and click **Apply**.
+3. If no `-xuhd` texture pack is active yet, the mod asks how you want to get the 8x textures:
+
+| | Automatic | Manual |
+| --- | --- | --- |
+| **How** | Click **Download Automatically**. | Click **Manual (GitHub)**, or open the [latest release](https://github.com/EspenJD/GDxHigh/releases/latest) yourself. |
+| **What happens** | The mod downloads the pack, checks its SHA-256 checksum, extracts it, turns it on, and reloads your textures. | Put `Vanilla-Extra-High-8x.zip` in `geode/config/geode.texture-loader/packs/` and enable it in Texture Loader. |
+| **Needs Texture Loader** | No. Without it, the pack goes in the mod's save folder. | Yes |
+
+The pack is about 753 MB. **Skip** turns on Extra High without downloading anything, and missing textures stay at High. You can start the download later from the mod's settings in Geode.
+
+> [!NOTE]
+> Uninstalling is safe. GD's own quality setting stays on High (`m_texQuality` = `3`) and the Extra High toggle is stored in Geode's mod save data, so removing the mod puts you back on High without touching `CCGameManager.dat`.
+
+## Highlights
+
+- **8x textures without broken layouts.** GD's global scale factor stays at High. Only `-xuhd` textures get a 2x density multiplier, so UI, other mods, and vanilla sheets keep their sizes.
+- **Fast loading.** Up to 6 threads decode textures while GD is still creating its window, using a PNG decoder built on `libdeflate` and SSE2.
+- **No shimmering at lower resolutions.** One extra mipmap level with trilinear and anisotropic filtering keeps 8x textures smooth at 720p, 1080p, and 1440p.
+- **Texture pack stacking.** Texture Loader's pack order is respected, including partial sheets. A lower-priority 8x pack never overrides a higher-priority pack.
+- **GPU and crash protection.** Sheets larger than your GPU's `GL_MAX_TEXTURE_SIZE` fall back to High instead of turning black. If the game crashes while loading Extra High textures, Extra High is turned off for the next launch.
+- **Lower memory use.** The mod frees textures that GD leaves behind after a reload, which would otherwise cost over 5 GB of VRAM after the first switch between High and Extra High.
+
+## Mod Compatibility
+
+These mods are optional. The mod looks for them at runtime, so none of them is listed as a dependency in `mod.json`.
+
+| Mod | What Extra High does |
+| --- | --- |
+| Texture Loader (`geode.texture-loader`) | Follows its pack order and partial-sheet stacking (see [Creating `-xuhd` Texture Packs](#creating--xuhd-texture-packs)). |
+| Geode's own UI text (`geode::BitmapFont`) | Loads `-xuhd` fonts and scales their metrics by `0.5x`. |
+| Async Load API (`dankmeme.async-load-api`, used by Globed's icon preloader) | Redirects `-uhd` images and sheets to `-xuhd` and scales the parsed frames by `0.5x`. `-xuhd.plist` files are recognized by their contents, so hand-made sheets work even if their metadata does not name the `-xuhd` texture. |
+| More Icons (`hiimjustin000.more_icons`) | Stops `-xuhd` files from being listed as extra icons, and upgrades the vanilla icon paths it returns. |
+
+The Async Load API support is all-or-nothing. If one of its hooks cannot be installed, the mod logs a warning and everything loaded through that API stays at High.
+
+To see what gets loaded, turn on **Log -xuhd Asset Resolution** (`log-xuhd-loads`) in the mod settings. It writes `-xuhd` lookups, fallbacks, texture tags, and GPU size-guard messages to the Geode log.
 
 ## How It Works
+
+Each `-xuhd` texture is drawn at twice the density of High, while everything else in the game keeps its normal scale.
+
+<details>
+<summary><b>Scaling, fallback, and safety guards</b></summary>
 
 Instead of changing `CCDirector::m_fContentScaleFactor` globally (which would break vanilla `-uhd` sheets, third-party Geode mods, UI layouts, and `CCRenderTexture`s), Extra High keeps GD's base scale factor at **High (`4.0f`)** and tracks a per-texture density multiplier (`2.0f`) for every `-xuhd` texture loaded via sync, async, or live-reload paths.
 
@@ -11,7 +93,10 @@ Instead of changing `CCDirector::m_fContentScaleFactor` globally (which would br
 - **GPU `GL_MAX_TEXTURE_SIZE` safety guard** probes `-xuhd` image dimensions before GPU upload; oversized or unreadable sheets log a warning and fall back cleanly to `-uhd` (along with any paired `-xuhd.plist`/`.fnt`) instead of turning black.
 - **Crash-loop guard** detects crashes occurring during asset loading/reloading in Extra High mode and automatically disables Extra High on the next launch to prevent boot loops.
 
-### Loading Speed
+</details>
+
+<details>
+<summary><b>Loading speed and memory</b></summary>
 
 An `-xuhd` sheet has four times as many pixels as its `-uhd` version. These parts keep loading times close to High without lowering the quality.
 
@@ -21,19 +106,14 @@ An `-xuhd` sheet has four times as many pixels as its `-uhd` version. These part
 - **No leftovers after a reload:** GD never frees the textures it loaded while starting, which would cost over 5 GB of VRAM after the first switch between High and Extra High. The mod frees them when GD drops its texture cache.
 - **No duplicate textures:** GD forgets the textures of icons and death effects it no longer needs, but keeps their sprite frames, so the memory stays in use and the next load creates the texture again. The mod reuses icon textures instead, and frees the previous death effect when another one is loaded. With Globed installed, death effects stay loaded and are reused. A texture is also loaded only once if mods write its path with different slashes.
 
-## Player Usage
-
-1. Install `snix.extra_high_quality.geode` (and optionally `geode.texture-loader` if you want to stack other texture packs on top).
-2. Open **Options -> Graphics -> Texture Quality**, cycle past **High** to select **Extra High**, and click **Apply**.
-3. **Getting the 8x Textures:** If no `-xuhd` texture pack is active yet, the mod prompts you with three choices:
-   - **Download Automatically:** Streams `Vanilla-Extra-High-8x.zip` directly from [GitHub Releases](https://github.com/EspenJD/GDxHigh/releases/latest) (~550–760 MB) with a live progress bar, verifies its SHA-256 checksum (when present), extracts it safely into your Texture Loader packs folder (or the mod's save folder if Texture Loader isn't installed), activates it automatically, and reloads textures.
-   - **Manual (GitHub):** Opens GitHub Releases in your browser so you can download `Vanilla-Extra-High-8x.zip` yourself and drop it into `geode/config/geode.texture-loader/packs/`.
-   - **Skip:** Continues enabling Extra High without downloading (falls back to High for missing `-xuhd` assets).
-   - You can also trigger **Download** or open **GitHub** at any time from **Geode Mod Settings -> Extra High Quality**.
-4. **Uninstall-safe:** GD's own `m_texQuality` save value stays on **High (`3`)**, while the Extra High toggle is stored in Geode mod save data. Uninstalling the mod cleanly reverts GD to High without corrupting `CCGameManager.dat`.
-5. Enable **Log -xuhd Asset Resolution** (`log-xuhd-loads`) in Geode mod settings to inspect `-xuhd` lookups, fallbacks, texture tags, and GPU size-guard messages in the Geode log.
+</details>
 
 ## Creating `-xuhd` Texture Packs
+
+Add `-xuhd` files to any Texture Loader pack. A PNG at twice the `-uhd` size is enough; matching `.plist` and `.fnt` files are optional.
+
+<details>
+<summary><b>File formats, sheets and fonts, pack priority, gutters, and limitations</b></summary>
 
 Place `-xuhd` files in any `geode.texture-loader` texture pack (or in `Resources/`).
 
@@ -74,22 +154,14 @@ With **Trilinear Mipmaps & Anisotropic Filtering** (`xuhd-mipmaps`, on by defaul
 ### Known Raw-Pixel Consumer Limitations
 Direct raw-pixel consumers that bypass `CCSprite` UV scaling or compute layout directly from `CCTexture2D::getContentSizeInPixels()` / `getPixelsWide()` (such as `CCLabelAtlas`) see true 8x pixel dimensions. Mods drawing custom geometry against `-xuhd` textures can query `extra_high::getTextureScaleMultiplier(tex)` to account for the 2x density.
 
-## Compatibility With Other Mods
-
-These mods are optional. The mod looks for them at runtime, so none of them is listed as a dependency in `mod.json`.
-
-| Mod | What Extra High does |
-| --- | --- |
-| Texture Loader (`geode.texture-loader`) | Follows its pack order and partial-sheet stacking (see above). |
-| Geode's own UI text (`geode::BitmapFont`) | Loads `-xuhd` fonts and scales their metrics by `0.5x`. |
-| Async Load API (`dankmeme.async-load-api`, used by Globed's icon preloader) | Redirects `-uhd` images and sheets to `-xuhd` and scales the parsed frames by `0.5x`. `-xuhd.plist` files are recognized by their contents, so hand-made sheets work even if their metadata does not name the `-xuhd` texture. |
-| More Icons (`hiimjustin000.more_icons`) | Stops `-xuhd` files from being listed as extra icons, and upgrades the vanilla icon paths it returns. |
-
-The Async Load API support is all-or-nothing. If one of its hooks cannot be installed, the mod logs a warning and everything loaded through that API stays at High.
+</details>
 
 ## Public Mod API
 
 Other Geode mods can depend on `snix.extra_high_quality` optionally using Geode's event-export API (no hard linking required). `snix.extra_high_quality` uses `"early-load": true`, so its exports are registered before standard mods load; for best portability with optional dependencies, call API functions after `ModsLoaded` (e.g., from `$on_game(Loaded)` or later).
+
+<details>
+<summary><b>Setup and code example</b></summary>
 
 Add to `mod.json`:
 ```json
@@ -130,11 +202,16 @@ extra_high::ExtraHighChangedEvent().listen([](bool isNowEnabled) {
 }).leak();
 ```
 
+</details>
+
 ## Generating the Vanilla 8x Pack
 
-`tools/upscale_to_xuhd.py` upscales the vanilla `-uhd` textures to a `-xuhd` Texture Loader pack using the **StarSample V2.0** vector-cartoon super-resolution models (`2x-StarSample-V2-HQ` HAT Transformer for all icons and `2x-StarSample-V2` ESRGAN for UI/sheets/fonts/backgrounds by default), with separate AI alpha upscaling, automatic grayscale chroma locking (zero colored pixels on monochrome black outlines), seamless wrap-X tiling for backgrounds, Lanczos 2× for soft glows/fire, and exact 2× nearest-neighbor for pixel art.
+`tools/upscale_to_xuhd.py` upscales the vanilla `-uhd` textures to a `-xuhd` Texture Loader pack using the **[StarSample V2.0](https://github.com/Derpiesaurus/models)** vector-cartoon super-resolution models (`2x-StarSample-V2-HQ` HAT Transformer for all icons and `2x-StarSample-V2` ESRGAN for UI/sheets/fonts/backgrounds by default), with separate AI alpha upscaling, automatic grayscale chroma locking (zero colored pixels on monochrome black outlines), seamless wrap-X tiling for backgrounds, Lanczos 2× for soft glows/fire, and exact 2× nearest-neighbor for pixel art.
 
-It needs Python 3 with PyTorch (CUDA recommended), `spandrel`, `numpy`, and `Pillow` (pre-installed in `tools/.venv/`). Model weights are cached in `tools/weights/` and auto-downloaded on first run if missing. Optional `tools/bin/tm2_finish.dll` accelerates transparent-pixel RGB bleeding (falls back to NumPy automatically).
+<details>
+<summary><b>Requirements, commands, and options</b></summary>
+
+It needs Python 3 with PyTorch (CUDA recommended), `spandrel`, `numpy`, and `Pillow`. The command below assumes they are installed in a virtual environment at `tools/.venv/`, which is not part of the repository. Model weights are cached in `tools/weights/` and auto-downloaded on first run if missing. Optional `tools/bin/tm2_finish.dll` accelerates transparent-pixel RGB bleeding (falls back to NumPy automatically). Its source and build command are in [`tools/tm2_finish.cpp`](tools/tm2_finish.cpp).
 
 Run:
 
@@ -153,7 +230,11 @@ tools\.venv\Scripts\python.exe tools/upscale_to_xuhd.py
 
 Sheets are re-packed at exactly twice their size. Frames whose edges the `-uhd` sheet repeats in the gutter get the same treatment at 2 px; other frames keep an empty gutter, as in vanilla.
 
-### Packaging a GitHub Release
+</details>
+
+<details>
+<summary><b>Packaging a GitHub release</b></summary>
+
 To bundle `Vanilla-Extra-High-8x.zip`, its `.sha256` checksum (verified automatically by the in-mod downloader), and `snix.extra_high_quality.geode` into `dist/`:
 
 ```cmd
@@ -162,9 +243,14 @@ python tools/package_release_pack.py
 
 Pass `--optimize` to run a lossless `oxipng` pass on a temporary copy before zipping. Upload all three files from `dist/` to a GitHub Release so both automatic in-mod downloads and manual downloads work immediately.
 
+</details>
+
 ## Building
 
 Requires CMake, Visual Studio 2022 Build Tools (`vcvars64`), LLVM `clang-cl` + `lld-link`, Ninja, Geode CLI `>=4.0.1`, and `GEODE_SDK` pointing to Geode SDK `6.1.0`.
+
+<details>
+<summary><b>Build commands</b></summary>
 
 ```cmd
 "C:\Program Files\Microsoft Visual Studio\2022\Community\VC\Auxiliary\Build\vcvars64.bat"
@@ -174,3 +260,5 @@ cmake --build build
 ```
 
 CMake downloads [libdeflate](https://github.com/ebiggers/libdeflate) (MIT license) and links it statically, so players do not need anything extra.
+
+</details>
