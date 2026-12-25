@@ -83,6 +83,9 @@ These mods are optional. The mod looks for them at runtime, so none of them is l
 | Async Load API (`dankmeme.async-load-api`, used by Globed's icon preloader) | Redirects `-uhd` images and sheets to `-xuhd` and scales the parsed frames by `0.5x`. `-xuhd.plist` files are recognized by their contents, so hand-made sheets work even if their metadata does not name the `-xuhd` texture. |
 | More Icons (`hiimjustin000.more_icons`) | Stops `-xuhd` files from being listed as extra icons, and upgrades the vanilla icon paths it returns. |
 
+> [!NOTE]
+> **Globed VRAM usage:** Using **Globed** together with **Extra High** can use a substantial amount of VRAM (~6 GB total, vs. ~2.2–2.5 GB without Globed preloading) because Globed preloads every vanilla icon and death effect at 8x on startup. If you are short on VRAM, enable **Defer Preloading** in Globed's settings.
+
 The Async Load API support is all-or-nothing. If one of its hooks cannot be installed, the mod logs a warning and everything loaded through that API stays at High.
 
 To see what gets loaded, turn on **Log -xuhd Asset Resolution** (`log-xuhd-loads`) in the mod settings. It writes `-xuhd` lookups, fallbacks, texture tags, and GPU size-guard messages to the Geode log.
