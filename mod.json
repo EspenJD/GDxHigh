@@ -5,7 +5,7 @@
     },
     "id": "snix.extra_high_quality",
     "name": "Extra High Quality",
-    "version": "v1.0.0",
+    "version": "v1.0.1",
     "developer": "Snix",
     "early-load": true,
     "description": "Adds an Extra High (8x, -xuhd) texture quality tier above High with automatic fallback to High (-uhd), Texture Loader support, and a public mod API.",
