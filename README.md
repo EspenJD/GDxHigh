@@ -273,3 +273,7 @@ cmake --build build
 CMake downloads [libdeflate](https://github.com/ebiggers/libdeflate) (MIT license) and links it statically, so players do not need anything extra.
 
 </details>
+
+## License
+
+The mod's code is available under the [MIT License](LICENSE). This does not cover Geometry Dash artwork, including the upscaled textures in the 8x pack, which belongs to RobTop Games.
